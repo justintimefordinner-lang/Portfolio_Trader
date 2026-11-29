@@ -48,3 +48,17 @@ cd ~/portfolio-manager && docker compose pull trader && docker compose up -d tra
 Updates: Settings → Update now in the dashboard pulls the newest trader image along with the others.
 
 On your phone, install the ntfy app and subscribe to the same topic. Pause pushes any time with `touch trader-state/paused`.
+
+## Sensa Market data from the Pi (optional)
+
+`tools/sensa_mcp.sh` signs a machine with no browser in to the Sensa Market MCP server and calls its tools with plain
+`curl`: no model and no desktop app. The server signs clients in through a browser; the script prints a link to open on
+any other device, then takes the address the browser lands on, pasted back, and trades it for a token kept in
+`trader-state/sensa-mcp/` (readable by your user only). Nothing in the trader uses it yet.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/justintimefordinner-lang/Portfolio_Trader/main/tools/sensa_mcp.sh -o ~/sensa_mcp.sh && chmod +x ~/sensa_mcp.sh
+```
+
+Then `~/sensa_mcp.sh login`, and `~/sensa_mcp.sh tools` to list what the server offers. `status` shows when the token
+expires; `logout` revokes and deletes it.
