@@ -49,7 +49,11 @@ Updates: Settings → Update now in the dashboard pulls the newest trader image 
 
 On your phone, install the ntfy app and subscribe to the same topic. Pause pushes any time with `touch trader-state/paused`.
 
-## Sensa Market data from the Pi (optional)
+## Sensa Market from the command line (optional)
+
+The dashboard has its own Sensa Market connection now (Settings → Sensa Market connection), which signs in and fetches
+the Hedge Desk's data with no commands. This script is the same sign-in for a terminal, useful for looking at what the
+server returns.
 
 `tools/sensa_mcp.sh` signs a machine with no browser in to the Sensa Market MCP server and calls its tools with plain
 `curl`: no model and no desktop app. The server signs clients in through a browser; the script prints a link to open on
@@ -61,10 +65,5 @@ curl -fsSL https://raw.githubusercontent.com/justintimefordinner-lang/Portfolio_
 ```
 
 Then `~/sensa_mcp.sh login`, and `~/sensa_mcp.sh tools` to list what the server offers. `probe` samples the quote and chain tools
-into `~/sensa-probe.txt`, trimmed.
-
-Once a sign-in is there, the trader fetches from Sensa about once an hour while the market is open (`sensa_desk.py`) and writes
-`data/hedge-desk-sensa.json` for the dashboard's Hedge Desk: the QQQ and SMH put chains its hedge shapes use, the VIX futures
-curve (worked out from VIX options by put-call parity, since Sensa has no futures feed) and the day's move in VIX and VXN. No
-model is involved. `SENSA_INTERVAL=0` in `trader-state/.env` turns it off; deleting the sign-in (`sensa_mcp.sh logout`) does too. `status` shows when the token
+into `~/sensa-probe.txt`, trimmed. `status` shows when the token
 expires; `logout` revokes and deletes it.
