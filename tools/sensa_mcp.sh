@@ -22,6 +22,7 @@
 #   sensa_mcp.sh status                is there a token, and when does it expire
 #   sensa_mcp.sh tools                 list the server's tools (raw JSON)
 #   sensa_mcp.sh call NAME ['{"k":"v"}']   call one tool with JSON arguments
+#   sensa_mcp.sh probe                 sample the quote and chain tools, trimmed, into ~/sensa-probe.txt
 #   sensa_mcp.sh logout                revoke and delete the token
 #
 # Needs bash, curl and openssl. The token is never printed.
@@ -213,6 +214,64 @@ cmd_call() {
   rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' | pretty
 }
 
+# Third Friday of a month given as YYYY-MM (the standard monthly expiration).
+third_friday() {
+  local dow
+  dow=$(date -d "$1-01" +%u) # 1 Mon … 7 Sun
+  date -d "$1-01 +$(( (5 - dow + 7) % 7 + 14 )) days" +%F
+}
+days_until() { echo $(( ($(date -d "$1" +%s) - $(date -d "$(date +%F)" +%s)) / 86400 )); }
+# First monthly expiration at least $1 days out.
+monthly_exp() {
+  local i exp
+  for i in 0 1 2 3 4 5; do
+    exp=$(third_friday "$(date -d "$(date +%Y-%m-01) +$i month" +%Y-%m)")
+    if [ "$(days_until "$exp")" -ge "$1" ]; then echo "$exp"; return; fi
+  done
+}
+# First monthly VIX expiration at least $1 days out: the Wednesday 30 days
+# before the third Friday of the month after.
+vix_exp() {
+  local i exp
+  for i in 1 2 3 4 5 6; do
+    exp=$(date -d "$(third_friday "$(date -d "$(date +%Y-%m-01) +$i month" +%Y-%m)") -30 days" +%F)
+    if [ "$(days_until "$exp")" -ge "$1" ]; then echo "$exp"; return; fi
+  done
+}
+
+# One sample call, trimmed, so the shape of the answer can be read without
+# scrolling through a whole chain.
+sample() {
+  local title="$1" name="$2" args="$3" lines="${4:-60}" out
+  echo
+  echo "=== $title"
+  echo "    $name $args"
+  out=$(rpc '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' | pretty) || out="(the call failed)"
+  printf '%s\n' "$out" | sed -n "1,${lines}p"
+  [ "$(printf '%s\n' "$out" | wc -l)" -le "$lines" ] || echo "    … trimmed at $lines lines"
+}
+
+# A handful of calls that show what the server returns for the things the hedge
+# desk needs: index levels, VIX futures (if it has them), and put/call chains.
+cmd_probe() {
+  local file="$HOME/sensa-probe.txt" fund vix
+  fund=$(monthly_exp 40)
+  vix=$(vix_exp 21)
+  {
+    echo "sensa_mcp probe, $(date -u +%FT%TZ)"
+    cmd_status
+    open_session
+    sample "Index and fund quotes" get_live_quotes '{"symbols":["VIX","VXN","VIX3M","VIX9D","QQQ","SMH"]}' 90
+    sample "VIX futures, three guesses at the symbol" get_live_quotes '{"symbols":["/VX","VX1!","/VXZ26"]}' 40
+    sample "QQQ expirations" get_option_expirations '{"underlying":"QQQ","withSettlementTime":false}' 40
+    sample "QQQ chain, $fund" get_option_chain '{"underlying":"QQQ","expirations":["'"$fund"'"]}' 90
+    sample "VIX expirations" get_option_expirations '{"underlying":"VIX","withSettlementTime":false}' 40
+    sample "VIX chain, $vix" get_option_chain '{"underlying":"VIX","expirations":["'"$vix"'"]}' 90
+  } 2>&1 | tee "$file"
+  echo
+  echo "Saved to $file"
+}
+
 cmd_logout() {
   if [ -s "$TOKEN_FILE" ] && [ -s "$CLIENT_FILE" ]; then
     curl -sS -m 30 -o /dev/null -X POST "$BASE/oauth/revoke" \
@@ -228,6 +287,7 @@ case "${1:-}" in
   status) cmd_status ;;
   tools) cmd_tools ;;
   call) shift; cmd_call "$@" ;;
+  probe) cmd_probe ;;
   logout) cmd_logout ;;
   *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

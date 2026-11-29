@@ -60,5 +60,6 @@ any other device, then takes the address the browser lands on, pasted back, and 
 curl -fsSL https://raw.githubusercontent.com/justintimefordinner-lang/Portfolio_Trader/main/tools/sensa_mcp.sh -o ~/sensa_mcp.sh && chmod +x ~/sensa_mcp.sh
 ```
 
-Then `~/sensa_mcp.sh login`, and `~/sensa_mcp.sh tools` to list what the server offers. `status` shows when the token
+Then `~/sensa_mcp.sh login`, and `~/sensa_mcp.sh tools` to list what the server offers. `probe` samples the quote and chain tools
+into `~/sensa-probe.txt`, trimmed. `status` shows when the token
 expires; `logout` revokes and deletes it.
