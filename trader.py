@@ -361,6 +361,24 @@ def note_pass(kind: str, result: dict) -> None:
         _write(out_path, doc)
 
 
+_sensa_broken = False
+
+
+def sensa_tick() -> None:
+    """Optional: Sensa Market data for the dashboard's Hedge Desk (sensa_desk.py). It runs on
+    its own thread and only when a Sensa sign-in exists in the state folder."""
+    global _sensa_broken
+    if _sensa_broken:
+        return
+    try:
+        import sensa_desk
+
+        sensa_desk.tick(DATA_DIR, STATE_DIR, market_open(), _log)
+    except Exception as exc:  # noqa: BLE001 — an optional feed must never stop the trader
+        _sensa_broken = True
+        _log(f"sensa: switched off until restart ({str(exc)[:160]})")
+
+
 def run_requested() -> bool:
     """The app's "Run now": a full pass, whatever the clock says. Removes the marker first so a failing pass can't loop."""
     path = os.path.join(DATA_DIR, RUN_FILE)
@@ -400,6 +418,7 @@ def main() -> None:
                 note_pass("auto", r)
                 waiting = r.get("waiting") == "scan"
             run_requested()
+            sensa_tick()
         except Exception as exc:  # noqa: BLE001 — never let one bad pass stop the loop
             _log(f"ERROR - {exc}")
             try:
