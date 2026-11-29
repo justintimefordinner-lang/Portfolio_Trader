@@ -289,5 +289,5 @@ case "${1:-}" in
   call) shift; cmd_call "$@" ;;
   probe) cmd_probe ;;
   logout) cmd_logout ;;
-  *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
