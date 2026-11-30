@@ -22,6 +22,10 @@ Timing (the backtest traded once a day at 11:00 ET; the user wants it hourly):
     If a day ends with no slot served, a note says so.
   * the dashboard's "Run now" drops data/trader-run: a full pass, any time, any
     day, against whatever scan is on disk.
+  * the hedges (the long-dated SMH puts and the playbook's book on top of them,
+    playbook.py) follow the same clock: their sells are checked on every pass,
+    their buys built in the entry slots. What the playbook has to remember
+    between passes is kept in /state/playbook.json.
 
 Accounts: every account in the merged snapshot (base data/, data/acct2/,
 data/manual/ …) except the Auto Trader paper account, which paper.py runs on
@@ -41,9 +45,17 @@ import socket
 import time
 from datetime import date, datetime, timedelta, timezone
 
-import notify
-import paper
-import suggest
+try:  # /state/.env first: the modules below read their settings from the environment as they load
+    from dotenv import load_dotenv as _load_env
+
+    _load_env()
+except ImportError:
+    pass
+
+import notify  # noqa: E402
+import paper  # noqa: E402
+import playbook  # noqa: E402
+import suggest  # noqa: E402
 
 DATA_DIR = os.environ.get("APP_DATA_DIR", "/app/data")
 STATE_DIR = os.environ.get("TRADER_STATE_DIR", ".")
@@ -67,6 +79,7 @@ RESEND_MOVE_PCT = 15.0
 KEEP = 300  # suggestions kept in the file
 ENTRY_KINDS = ("csp", "cc", "hedge", "note")
 HWM_FILE = os.path.join(STATE_DIR, "hwm.json")  # {account id: {"high": dollars, "at": iso}}: the hedge rule's high-water marks
+PB_FILE = os.path.join(STATE_DIR, "playbook.json")  # per account: the hedge ladders' lot sizes and the playbook's pacing (which round, which half)
 
 socket.setdefaulttimeout(30)
 
@@ -225,6 +238,7 @@ def run_once(force: bool = False, now: float | None = None, entries: bool | None
         return {"skipped": "market closed" if not market_open(when) else f"before {min(ENTRY_HOURS):02d}:00 ET"}
     ctx = suggest.load_context(DATA_DIR)
     ctx["hwm"] = _read(HWM_FILE, {}) or {}  # the hedge rule's high-water marks; written back after the pass
+    ctx["pb"] = _read(PB_FILE, {}) or {}
     today = to_et(when).date().isoformat()
     day = _read(DAY_FILE, {}) or {}
     slot = current_slot(when)
@@ -276,6 +290,7 @@ def run_once(force: bool = False, now: float | None = None, entries: bool | None
         except Exception as exc:  # noqa: BLE001 — the paper book must never block the live suggestions
             _log(f"paper: ERROR - {exc}")
     _write(HWM_FILE, ctx.get("hwm") or {})
+    _write(PB_FILE, ctx.get("pb") or {})
 
     out_path = os.path.join(DATA_DIR, OUT_FILE)
     existing = {s["key"]: s for s in (_read(out_path, {}) or {}).get("suggestions", [])}
@@ -383,7 +398,8 @@ def main() -> None:
     cfg = notify.config()
     hours = ", ".join(f"{h:02d}:00" for h in ENTRY_HOURS) or "none"
     _log(f"trader started — closes every {INTERVAL}s from {min(ENTRY_HOURS):02d}:00 ET to the close, entries at {hours} ET, every account; "
-         + (f"hedge {suggest.H['sym']} {suggest.H['frac']:.0%} at highs, out at {suggest.H['tp']:g}x; " if suggest.H["on"] else "hedge off; ") + "ntfy "
+         + (f"hedge {suggest.H['sym']} {suggest.H['frac']:.0%} at highs, out at " + (f"{suggest.H['t1']:g}x/{suggest.H['t2']:g}x/{suggest.H['t3']:g}x; " if suggest.H["ladder"] else f"{suggest.H['tp']:g}x; ") if suggest.H["on"] else "hedge off; ")
+         + ("playbook hedges on; " if playbook.ON else "playbook hedges off; ") + ("exposure ceiling on; " if playbook.CEILING_ON else "exposure ceiling off; ") + "ntfy "
          + (f"{cfg['url']}/{cfg['topic'][:4]}…" if cfg["topic"] else "OFF (set NTFY_TOPIC)")
          + ("" if os.path.isdir(INBOX_DIR) else "; bridge inbox not mounted, relying on its scheduled scan"))
     next_pass = 0.0  # a pass at start-up (the clock still decides what it does), then on the clock

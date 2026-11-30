@@ -297,11 +297,22 @@ def main() -> int:
     check("a stored mark below the history is raised to it (the install-day seed is forgotten)", not [s for s in suggest.build(ctx_s, "HED", today=date.today(), entries=True) if s["kind"] == "hedge"] and ctx_s["hwm"]["HED"]["high"] == 2_300_000, str(ctx_s.get("hwm")))
     check("VIX 22: no hedge", not [s for s in suggest.build(hctx(2_000_000, vix=22.0), "HED", today=date.today(), entries=True) if s["kind"] == "hedge"])
     check("outside the entry window: no hedge buy", not [s for s in suggest.build(hctx(2_000_000), "HED", today=date.today(), entries=False) if s["kind"] == "hedge"])
-    lot = lambda mark, exp, qty=4: {"id": "hl", "kind": "other", "symbol": "SMH", "optionType": "put", "side": "long", "qty": qty, "strike": 540, "expiration": exp, "entryPerShare": 20.0, "mark": mark, "delta": -0.2, "theta": 0, "iv": 0.2, "breakeven": 520, "underlyingPrice": 600}
+    lot = lambda mark, exp, qty=4: {"id": "hl", "kind": "other", "symbol": "SMH", "optionType": "put", "side": "long", "qty": qty, "strike": 540, "expiration": exp, "entryPerShare": 20.0, "mark": mark, "delta": -0.2, "theta": 0, "iv": 0.2, "breakeven": 520, "underlyingPrice": 600,
+                                    "openedAt": (date.today() - timedelta(days=120)).isoformat()}
     h4 = [s for s in suggest.build(hctx(2_000_000, opts=[lot(22.0, hx)]), "HED", today=date.today(), entries=True) if s["kind"].startswith("hedge")]
     check("4 contracts already on: top up to the half with 4 more, no exit yet", [(s["kind"], s["qty"]) for s in h4] == [("hedge", 4)], str(h4))
     h5 = [s for s in suggest.build(hctx(2_000_000, opts=[lot(52.0, hx)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
-    check("the hedge at 2.6x its cost: sell it (checked every pass)", len(h5) == 1 and h5[0]["qty"] == 4 and h5[0]["price"] == 52.0 and "2.6×" in h5[0]["detail"], str(h5))
+    check("the hedge at 2.6x its cost: the ladder's first two pieces go (2 of 4), checked every pass", len(h5) == 1 and h5[0]["qty"] == 2 and h5[0]["price"] == 52.0 and "2.6×" in h5[0]["detail"] and h5[0]["key"].endswith("|t2"), str(h5))
+    h5a = [s for s in suggest.build(hctx(2_000_000, opts=[lot(42.0, hx, qty=10)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
+    check("ten contracts at 2.1x: 30% goes (3), the rest waits for 2.5x and 3x", len(h5a) == 1 and h5a[0]["qty"] == 3 and h5a[0]["key"].endswith("|t1"), str(h5a))
+    h5b = {**hctx(2_000_000, opts=[lot(42.0, hx, qty=7)]), "pb": {"HED": {"base": {"q0": 10}}}}
+    check("with those 3 already sold, 2.1x asks for nothing more", not [s for s in suggest.build(h5b, "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"])
+    h5c = [s for s in suggest.build(hctx(2_000_000, opts=[lot(61.0, hx, qty=4)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
+    check("at 3x the whole lot goes", len(h5c) == 1 and h5c[0]["qty"] == 4 and h5c[0]["key"].endswith("|t3"), str(h5c))
+    suggest.H["ladder"] = False
+    h5d = [s for s in suggest.build(hctx(2_000_000, opts=[lot(52.0, hx)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
+    check("HEDGE_LADDER=0: the whole lot at 2.5x, as before", len(h5d) == 1 and h5d[0]["qty"] == 4, str(h5d))
+    suggest.H.update(H0)
     h6 = [s for s in suggest.build(hctx(2_000_000, opts=[lot(10.0, (date.today() + timedelta(days=45)).isoformat())]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
     check("45 days from expiry: sell it", len(h6) == 1 and "45 days" in h6[0]["detail"], str(h6))
     suggest.H["minInvested"] = 0.80
@@ -332,6 +343,142 @@ def main() -> int:
     hlines = paper.undo(data, (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(timespec="seconds"))
     pacct = next(a for a in json.load(open(os.path.join(data, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)
     check("paper: undo reverses the hedge sale and purchase", not any(p.get("symbol") == "SMH" for p in pacct["positions"]) and sum(1 for l in hlines if l.startswith("undid") and "hedge" in l) == 2, str(hlines))
+
+    print("playbook: dial, budget, ladder")
+    import playbook
+    mk = lambda **kw: {"vix": None, "vxn": None, "front": None, "next": None, "vix3m": None, "jump": False, "chains": {"QQQ": None, "SMH": None}, "chainAge": None, **kw}
+    d1 = playbook.read_dial(mk(vxn=33.3, vix=23.8, front=22.79, next=22.71), 0.12)
+    check("dial: VXN 33, VIX 24 and a 12% drawdown read Stressed (the flat curve alone says Uneasy)", d1["setting"] == 2 and d1["readings"]["curve"] == 1 and abs(d1["gap"] - 9.5) < 1e-6, str(d1))
+    check("dial: Crisis needs VXN over 35, whatever the others say", playbook.read_dial(mk(vxn=30.0, vix=35.0), 0.25)["setting"] == 2 and playbook.read_dial(mk(vxn=36.0, vix=35.0), 0.02)["setting"] == 3)
+    check("dial: one bad reading does not move it", playbook.read_dial(mk(vxn=18.0, vix=13.0, front=15.0, next=16.0), 0.25)["setting"] == 0)
+    far_lot = lambda qty, value, dte=50: {"qty": qty, "cost": 500.0 * qty, "value": value, "dte": dte, "kind": "far", "width": 0.0}
+    a1 = playbook.ladder(far_lot(10, 11_000), 20.0, 10, False)
+    check("ladder: a far put at 2.2x sells 30% of the lot", a1 is not None and a1["qty"] == 3 and a1["tag"] == "x2", str(a1))
+    check("ladder: with that 30% gone, 2.2x asks for nothing more", playbook.ladder(far_lot(7, 7_700), 20.0, 10, False) is None)
+    a2 = playbook.ladder(far_lot(7, 14_350), 20.0, 10, False)
+    check("ladder: at 4.1x another 30% goes; the last 40% waits for VIX 40", a2 is not None and a2["qty"] == 3 and a2["tag"] == "x4" and playbook.ladder(far_lot(4, 8_200), 41.0, 10, False)["qty"] == 4, str(a2))
+    a3 = playbook.ladder(far_lot(4, 1_000, dte=28), 20.0, 4, True)
+    check("ladder: a far put 28 days out is rolled, in an entry slot only", a3 is not None and a3["roll"] and a3["qty"] == 4 and playbook.ladder(far_lot(4, 1_000, dte=28), 20.0, 4, False) is None, str(a3))
+    sp_lot = lambda qty, value, dte=40: {"qty": qty, "cost": 1000.0 * qty, "value": value, "dte": dte, "kind": "spread", "width": 40.0}
+    a4 = playbook.ladder(sp_lot(4, 8_400), 20.0, 4, False)
+    check("ladder: a spread at 2.1x sells half; at 80% of its width, all of it", a4 is not None and a4["qty"] == 2 and playbook.ladder(sp_lot(4, 13_000), 20.0, 4, False)["qty"] == 4, str(a4))
+    pfri = date(2026, 12, 4)  # a Friday
+    q_open = "2026-10-15"
+    closed_pb = {"longs": [{"id": "L1", "symbol": "SMH", "optionType": "put", "strike": 400, "expiration": "2027-06-18", "openedAt": q_open, "closedAt": "2026-11-20", "realizedPnl": -9_000},
+                           {"id": "L2", "symbol": "QQQ", "optionType": "put", "strike": 580, "expiration": "2026-12-18", "openedAt": q_open, "closedAt": "2026-11-20", "realizedPnl": 1_000},
+                           {"id": "L3", "symbol": "NVDA", "optionType": "call", "strike": 100, "expiration": "2027-12-17", "openedAt": q_open, "closedAt": "2026-11-20", "realizedPnl": -5_000}],
+                 "spreads": [{"id": "S1", "symbol": "QQQ", "optionType": "put", "isCredit": False, "openedAt": q_open, "closedAt": "2026-11-10", "realizedPnl": -3_000},
+                             {"id": "S2", "symbol": "QQQ", "optionType": "put", "isCredit": False, "openedAt": "2026-08-03", "closedAt": "2026-10-20", "realizedPnl": -2_000},
+                             {"id": "S3", "symbol": "SPY", "optionType": "put", "isCredit": True, "openedAt": q_open, "closedAt": "2026-11-10", "realizedPnl": -4_000}]}
+    spn = playbook.spend([], closed_pb, pfri, set())
+    # quarter: S1 -3,000 and L2 +1,000 net to 2,000 lost; year adds S2's 2,000. The long-dated SMH put, the NVDA call and the sold spread are not the playbook's.
+    check("budget counts net cost: winners offset losers, by when the hedge was opened", spn["quarter"] == 2_000 and spn["year"] == 4_000 and spn["wonQuarter"] == 1_000, str(spn))
+    check("a closed trade marked 'not a hedge' counts toward nothing", playbook.spend([], closed_pb, pfri, {"spread-S1"})["quarter"] == 0)
+    b1 = playbook.budget(1, 1_000_000, [], spn)
+    check("Uneasy budget: 2.5% of the account a quarter, less the 2,000 lost, plus half the 1,000 won", abs(b1["room"] - (25_000 - 2_000 + 500)) < 1e-6, str(b1))
+    check("the 3% limit on the hedge book binds", abs(playbook.budget(1, 1_000_000, [{"cost": 28_000.0, "value": 28_000.0}], {"year": 28_000.0, "quarter": 0.0, "wonQuarter": 0.0})["room"] - 2_000) < 1e-6)
+
+    print("playbook: what it buys")
+    ex = lambda n: (pfri + timedelta(days=n)).isoformat()
+    row = lambda n, strike, bid, ask: {"exp": ex(n), "dte": n, "strike": strike, "bid": bid, "ask": ask}
+    qqq_chain = {"sym": "QQQ", "price": 650.0, "puts": [row(49, 645, 14.0, 14.6), row(49, 605, 5.0, 5.3), row(63, 570, 4.0, 4.3), row(56, 585, 6.6, 6.9), row(56, 520, 0.9, 1.2)]}
+    smh_chain = {"sym": "SMH", "price": 440.0, "puts": [row(49, 435, 16.0, 16.6), row(49, 395, 5.0, 5.3)]}
+    q1 = playbook.quote("spread", "QQQ", qqq_chain, 5_000, pfri)
+    check("QQQ put spread 1% / 7% below, 49 days out: 14.50 less 5.05 = 9.45, five contracts for $5,000", q1 is not None and (q1["strike"], q1["shortStrike"], q1["price"], q1["n"], q1["skipped"]) == (645, 605, 9.45, 5, False), str(q1))
+    q2 = playbook.quote("crisis", "QQQ", qqq_chain, 5_000, pfri)
+    check("a crisis spread over its skip line (0.8% of the price) is not bought", q2 is not None and q2["skipped"] and q2["n"] == 0, str(q2))
+    check("no quote near the shape: nothing", playbook.quote("floor", "QQQ", qqq_chain, 5_000, pfri) is None)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    pctx = lambda vix=17.0, vxn=23.0, opts=(): {
+        "snapshot": {"data": {"PB1": {"summary": {"totalValue": 1_000_000, "equityValue": 0, "cryptoValue": 0, "cash": 1_000_000}, "equities": [], "options": list(opts), "valueHistory": []}},
+                     "accounts": [{"id": "PB1", "nickname": "Hedged", "mask": "0002", "type": "MARGIN"}]},
+        "scan": None, "report": None, "settings": None, "hwm": {}, "pb": {}, "closed": {}, "hedgeSettings": None, "deskSensa": None,
+        "vix": {"inputs": {"vix": vix, "vxn": vxn}},
+        "desk": {"meta": {"asOf": now_iso}, "chains": {"QQQ": qqq_chain, "SMH": smh_chain}, "vx": {"front": {"price": 18.0}, "next": {"price": 18.2}}, "vol": {"vixChgPct": 1.0, "vxnChgPct": 2.0}}}
+    c1 = pctx()
+    check("nothing is started on a Thursday (an Uneasy round opens on a Friday)", not suggest.build(pctx(), "PB1", today=pfri - timedelta(days=1), entries=True))
+    r1 = suggest.build(c1, "PB1", today=pfri, entries=True)
+    buys1 = {(s["symbol"], s.get("pb")): s for s in r1 if s["kind"] == "hedge"}
+    # Uneasy, $1M: 2.5% = $25,000 in two halves. First half $12,500: 30% a far QQQ put, 15% a VIX call spread, the rest in QQQ and SMH put spreads.
+    check("Uneasy on a Friday: the first half buys 8 far QQQ puts and 3 put spreads on each fund",
+          {k: v["qty"] for k, v in buys1.items()} == {("QQQ", "farU"): 8, ("QQQ", "spread"): 3, ("SMH", "spread"): 3} and all(s.get("book") == "playbook" for s in buys1.values()), str([(s["title"], s.get("qty")) for s in r1]))
+    sq = buys1.get(("QQQ", "spread")) or {}
+    check("the spread carries both legs and its limit: key, strikes, 9.45 a share, $2,835", sq.get("key") == f"hedge|QQQ|645-605|{ex(49)}" and sq.get("shortStrike") == 605 and sq.get("price") == 9.45 and sq.get("longPrice") == 14.5 and sq.get("shortPrice") == 5.05 and sq.get("amount") == 2835.0 and "skip line" in sq.get("detail", ""), str(sq))
+    vnote = next((s for s in r1 if s["key"].startswith("note|pb-vix|")), None)
+    check("the VIX call spread's 15% arrives as a note with its skip line, not a priced order", vnote is not None and vnote["amount"] == 1875.0 and "$2.25" in vnote["detail"], str(vnote))
+    r1b = suggest.build(c1, "PB1", today=pfri, entries=True)
+    check("a later slot the same day repeats the round, it does not buy the second half", [s["key"] for s in r1b] == [s["key"] for s in r1] and len(c1["pb"]["PB1"]["uneasyLeft"]) == 1, str(c1["pb"]["PB1"]))
+    check("outside the entry slots the playbook buys nothing", not [s for s in suggest.build(pctx(), "PB1", today=pfri, entries=False) if s["kind"] == "hedge"])
+    r2 = suggest.build(c1, "PB1", today=pfri + timedelta(days=3), entries=True)
+    r3 = suggest.build(c1, "PB1", today=pfri + timedelta(days=4), entries=True)
+    check("three days later the second half goes in; after that the round is done", len([s for s in r2 if s["kind"] == "hedge"]) == 3 and not [s for s in r3 if s["kind"] == "hedge"] and not c1["pb"]["PB1"]["uneasyLeft"], str([s["title"] for s in r2 + r3]))
+    cj = pctx()
+    cj["desk"]["vol"]["vxnChgPct"] = 16.0
+    check("never on a day VIX or VXN is up 15%", not [s for s in suggest.build(cj, "PB1", today=pfri, entries=True) if s["kind"] == "hedge"])
+    cs = pctx()
+    cs["desk"]["meta"]["asOf"] = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(timespec="seconds")
+    check("a chain five hours old prices nothing; the round waits for a fresh one", not suggest.build(cs, "PB1", today=pfri, entries=True) and "plan" not in cs["pb"]["PB1"])
+    # The ladder on what the account holds: a QQQ spread at 2.2x its cost, and a long-dated SMH put that is not the playbook's.
+    leg = lambda oid, side, strike, entry, mark, qty=4: {"id": oid, "kind": "put-spread", "symbol": "QQQ", "optionType": "put", "side": side, "qty": qty, "strike": strike, "expiration": ex(40), "entryPerShare": entry, "mark": mark, "delta": -0.3, "underlyingPrice": 620, "openedAt": "2026-11-20"}
+    smh_long = {"id": "sl", "kind": "other", "symbol": "SMH", "optionType": "put", "side": "long", "qty": 3, "strike": 400, "expiration": ex(250), "entryPerShare": 20.0, "mark": 22.0, "delta": -0.2, "underlyingPrice": 440, "openedAt": "2026-10-01"}
+    ch = pctx(opts=[leg("l1", "long", 645, 14.5, 30.0), leg("l2", "short", 605, 5.05, 9.21), smh_long])
+    lots_h = playbook.book(ch["snapshot"]["data"]["PB1"], pfri)
+    check("the hedge book holds the spread; the long-dated SMH put is its own layer", [(l["kind"], l["qty"], round(l["cost"]), round(l["value"])) for l in lots_h] == [("spread", 4, 3780, 8316)] and len(suggest.hedge_lots(ch["snapshot"]["data"]["PB1"], pfri)) == 1, str(lots_h))
+    rh = [s for s in suggest.build(ch, "PB1", today=pfri, entries=False) if s["kind"] == "hedge-close"]
+    check("a spread at 2.2x: sell half, at what it is worth", len(rh) == 1 and rh[0]["qty"] == 2 and rh[0]["price"] == 20.79 and rh[0]["shortStrike"] == 605 and rh[0]["key"].endswith("|x2") and rh[0].get("book") == "playbook", str(rh))
+
+    print("exposure ceiling")
+    cx = hctx(1_200_000)
+    cx["vix"] = {"inputs": {"vix": 13.0, "vxn": 14.0}}
+    rx = suggest.build(cx, "HED", today=date.today(), entries=True)
+    # $900k of shares + 10 sold puts at 0.3 delta on a $100 strike = $930k, 77.5% of $1.2M; the ceiling at VXN 14 is 70%.
+    check("VXN 14, real exposure 78%: over the 70% ceiling, so no new puts, and a note says why", not [s for s in rx if s["kind"] == "csp"] and any(s["key"] == "note|ceiling" and "70%" in s["detail"] for s in rx), str([(s["kind"], s["symbol"]) for s in rx]))
+    cy = hctx(1_200_000)
+    cy["vix"] = {"inputs": {"vix": 22.0, "vxn": 30.0}}
+    ry = suggest.build(cy, "HED", today=date.today(), entries=True)
+    check("VXN 30: no ceiling, the puts are sized as before", bool([s for s in ry if s["kind"] == "csp"]) and not any(s["key"] == "note|ceiling" for s in ry))
+    check("ceiling by VXN zone: 70% / 80% / 95% / none, and none without a reading", [playbook.ceiling(v) for v in (14.9, 18.9, 24.9, 25.0, None)] == [0.70, 0.80, 0.95, 1.0, 1.0])
+
+    print("paper account: playbook trades")
+    pacct = next(a for a in json.load(open(os.path.join(data, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)
+    pacct["positions"], pacct["cash"] = [], 100_000
+    sexp = ex(49)
+    s_buy = {"kind": "hedge", "book": "playbook", "key": f"hedge|QQQ|645-605|{sexp}", "symbol": "QQQ", "strike": 645, "shortStrike": 605, "expiration": sexp, "qty": 4, "price": 9.45, "longPrice": 14.5, "shortPrice": 5.05, "rule": "playbook: Uneasy"}
+    done: set = set()
+    t_buy = paper.apply(data, pacct, [s_buy], pday, "2026-10-01T15:00:00+00:00", done)
+    legs_p = [p for p in pacct["positions"] if p.get("pair")]
+    check("paper: a put spread is two rows sharing a pair id, paid for at its debit", len(legs_p) == 2 and len({p["pair"] for p in legs_p}) == 1 and {p["side"] for p in legs_p} == {"long", "short"} and abs(pacct["cash"] - (100_000 - 3_780)) < 0.01 and t_buy[0]["amount"] == -3780.0, f"{pacct['cash']} {legs_p}")
+    check("paper: the sold leg is neither spendable credit nor collateral", paper.credits(pacct) == 0 and paper.capacity(pacct, None, 16.3)["putObligations"] == 0)
+    check("paper: the same piece is not bought twice in a day", not paper.apply(data, pacct, [s_buy], pday, "2026-10-01T16:00:00+00:00", done) and len(pacct["positions"]) == 2)
+    s_sell = {"kind": "hedge-close", "book": "playbook", "key": f"hedge-close|QQQ|645-605|{sexp}|x2", "symbol": "QQQ", "strike": 645, "shortStrike": 605, "expiration": sexp, "qty": 2, "price": 20.0, "rule": "playbook: cash-in ladder"}
+    t_sell = paper.apply(data, pacct, [s_sell], pday, "2026-10-01T16:15:00+00:00", done)
+    srec = json.load(open(os.path.join(data, "manual", "spreads-closed.json")))["closed"]
+    check("paper: half sold at 20.00: +$2,110 booked as a bought spread, two contracts left on both legs", len(t_sell) == 1 and t_sell[0]["amount"] == 2110.0 and t_sell[0].get("partial") and [p["qty"] for p in pacct["positions"]] == [2, 2] and abs(pacct["cash"] - (96_220 + 4_000)) < 0.01
+          and len(srec) == 1 and srec[0]["realizedPnl"] == 2110.0 and srec[0]["isCredit"] is False and srec[0]["contracts"] == 2 and srec[0]["accountId"] == paper.PAPER_ID, f"{t_sell} {pacct['cash']} {srec}")
+    check("paper: the same ladder step is not sold twice", not paper.apply(data, pacct, [s_sell], pday, "2026-10-01T16:30:00+00:00", done))
+    for p in pacct["positions"]:
+        p["expiration"] = "2026-09-25"
+    lg_id = next(p["id"] for p in pacct["positions"] if p["side"] == "long")
+    cash_s = pacct["cash"]
+    t_exp = paper.settle_expired(data, pacct, {"options": [{"id": f"{paper.PAPER_ID}:{lg_id}", "underlyingPrice": 600.0}], "equities": []}, pday, "2026-10-01T16:45:00+00:00")
+    check("paper: at expiry the spread settles as one position (40 wide, fully in the money), no shares assigned", len(t_exp) == 1 and not pacct["positions"] and abs(pacct["cash"] - (cash_s + 8_000)) < 0.01, f"{t_exp} {pacct['positions']}")
+    check("the trader keeps the playbook's memory beside its other state", os.path.exists(trader.PB_FILE))
+    s_far = {"kind": "hedge", "book": "playbook", "key": f"hedge|QQQ|570|{ex(63)}", "symbol": "QQQ", "strike": 570, "shortStrike": None, "expiration": ex(63), "qty": 4, "price": 4.25, "longPrice": 4.25, "shortPrice": None}
+    pacct["positions"], pacct["cash"] = [], 50_000
+    paper.apply(data, pacct, [s_far], pday, "2026-10-01T15:00:00+00:00", set())
+    t_add = paper.apply(data, pacct, [{**s_far, "qty": 2, "price": 5.25, "longPrice": 5.25}], pday + timedelta(days=5), "2026-10-06T15:00:00+00:00", set())
+    check("paper: more of a contract already held goes into the same row at the average price", len(pacct["positions"]) == 1 and pacct["positions"][0]["qty"] == 6 and abs(pacct["positions"][0]["premium"] - 4.5833) < 1e-4
+          and abs(pacct["cash"] - (50_000 - 1_700 - 1_050)) < 0.01 and t_add[0].get("added"), f"{pacct['positions']} {pacct['cash']} {t_add}")
+
+    print("playbook: a roll")
+    far_q = {"id": "fq", "kind": "other", "symbol": "QQQ", "optionType": "put", "side": "long", "qty": 4, "strike": 600, "expiration": ex(28), "entryPerShare": 5.0, "mark": 4.0, "delta": -0.2, "underlyingPrice": 650, "openedAt": "2026-10-20"}
+    rr = suggest.build(pctx(opts=[far_q]), "PB1", today=pfri, entries=True)
+    r_sell = [s for s in rr if s["kind"] == "hedge-close"]
+    r_buy = {(s["symbol"], s["strike"]): s for s in rr if s["kind"] == "hedge"}
+    # The put cost $2,000 and is rolled into 4 of the 570s; the same Friday's Uneasy half (budget $23,000 left) wants 8 of the same contract.
+    check("a far put 28 days out: sold whole, replaced further out with the dollars it cost", len(r_sell) == 1 and r_sell[0]["qty"] == 4 and r_sell[0]["key"].endswith("|roll") and r_sell[0]["price"] == 4.0, str(r_sell))
+    check("the roll's replacement and the day's round on the same contract are one order (4 + 8)", len(r_buy) == 3 and r_buy[("QQQ", 570)]["qty"] == 12 and r_buy[("QQQ", 570)]["amount"] == 5100.0 and r_buy[("QQQ", 570)]["title"].startswith("Buy 12 ×"),
+          str([(s["title"], s["qty"], s["amount"]) for s in r_buy.values()]))
 
     print("notifications")
     check("ASCII header passes through", notify.header("Trading · Sell 2 x KLAC") == "Trading · Sell 2 x KLAC" or notify.header("Trading - Sell 2 x KLAC") == "Trading - Sell 2 x KLAC")

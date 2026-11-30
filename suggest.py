@@ -20,13 +20,18 @@ The rules (the wheel study's combo 87 with 0.75-delta LEAPS):
     strike still paying 0.5% of basis a week (from the bridge's ladder)
   * on 100+ shares with no long call: a note to buy a ~0.75Δ ~450-day LEAPS
   * notes: a name over its cap, collateral beyond cash and the VIX allowance
-  * the portfolio hedge (H below): SMH puts bought at highs, sold at 2.5x or 60 days out
+  * the portfolio hedge (H below): SMH puts bought at highs, sold in three pieces (30% at 2x,
+    30% at 2.5x, the rest at 3x) or 60 days out
+  * on top of it, the client hedge playbook (playbook.py): a dial, a budget, QQQ / SMH puts
+    and put spreads, a cash-in ladder; and its exposure ceiling on new puts
 """
 from __future__ import annotations
 
 import json
 import os
 from datetime import date, datetime, timezone
+
+import playbook
 
 MULT = 100
 CASH_EQUIVALENTS = {"SWVXX", "SNVXX", "SNSXX", "SNOXX", "SWGXX", "SNAXX", "SGUXX", "SNRXX", "SUTXX", "SWPXX"}
@@ -53,11 +58,12 @@ RANK = {
 # The portfolio hedge (backtested 2026-10-14, runs 125 and 133): SMH puts ~10% below spot,
 # 6-12 months out (SMH tracks a chip-heavy book; QQQ did less), notional half of committed, bought when the account is
 # at (within 5% of) its high with the VIX under 20 and at least a quarter invested;
-# held; the lot is sold at 2.5x its cost or inside 60 days of expiry; nothing is
-# rebought until the next high. Over 2022-2026 it lifted the return 46.9% -> 47.3%
-# a year, cut the worst drawdown 35.8% -> 31.1% and took the 2022 loss from 9.4% to 2.7%. Env
-# overrides: TRADER_HEDGE=0 turns it off; HEDGE_SYM (QQQ for a broader book), HEDGE_FRAC/OTM/TP/VIX_MAX/MIN_INVESTED/
-# BAND/DTE_LO/DTE_HI/CLOSE_DTE tune it.
+# held; sold in three pieces (30% at 2x its cost, 30% at 2.5x, the rest at 3x: run 160 of
+# the 2026-11-30 study, 31.8% a year against 30.0% for the whole lot at 2.5x through Nov 2026)
+# or inside 60 days of expiry; nothing is rebought until the next high. Env overrides:
+# TRADER_HEDGE=0 turns it off; HEDGE_SYM (QQQ for a broader book), HEDGE_FRAC/OTM/VIX_MAX/MIN_INVESTED/
+# BAND/DTE_LO/DTE_HI/CLOSE_DTE tune it; HEDGE_T1/T2/T3 move the ladder and HEDGE_LADDER=0 sells
+# the whole lot at HEDGE_TP as before.
 def _envf(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, "") or default)
@@ -70,6 +76,10 @@ H = {
     "sym": (os.environ.get("HEDGE_SYM") or "SMH").strip().upper(), "frac": _envf("HEDGE_FRAC", 0.5), "otm": _envf("HEDGE_OTM", 0.10), "tp": _envf("HEDGE_TP", 2.5),
     "vixMax": _envf("HEDGE_VIX_MAX", 20.0), "minInvested": _envf("HEDGE_MIN_INVESTED", 0.25), "band": _envf("HEDGE_BAND", 0.05),
     "dteLo": int(_envf("HEDGE_DTE_LO", 180)), "dteHi": int(_envf("HEDGE_DTE_HI", 365)), "closeDte": int(_envf("HEDGE_CLOSE_DTE", 60)),
+    # The exit ladder (backtest run 160): 30% of the lot at t1 x its cost, 30% at t2, the rest at t3.
+    # HEDGE_LADDER=0 goes back to selling the whole lot at HEDGE_TP.
+    "ladder": (os.environ.get("HEDGE_LADDER", "1") or "").strip().lower() not in ("0", "false", "no", "off", ""),
+    "t1": _envf("HEDGE_T1", 2.0), "t2": _envf("HEDGE_T2", 2.5), "t3": _envf("HEDGE_T3", 3.0),
 }
 
 
@@ -113,6 +123,30 @@ def account_label(acct: dict) -> str:
     return str(acct.get("nickname") or f"{acct.get('type') or 'Account'} {acct.get('mask') or ''}".strip())
 
 
+def load_closed(data_dir: str) -> dict:
+    """Closed long options and spreads by account id, from every bridge's folder: the
+    playbook's budget counts what closed hedges lost. A record carries its account, or
+    takes the one account of the folder it sits in."""
+    out: dict[str, dict] = {}
+    dirs = [data_dir]
+    try:
+        dirs += sorted(os.path.join(data_dir, d) for d in os.listdir(data_dir) if os.path.isdir(os.path.join(data_dir, d)))
+    except OSError:
+        pass
+    for d in dirs:
+        snap = _read(os.path.join(d, "snapshot.json"))
+        listed = snap.get("accounts") or [] if isinstance(snap, dict) else []
+        ids = [a.get("id") for a in listed if isinstance(a, dict) and a.get("id")]
+        only = ids[0] if len(ids) == 1 and os.path.basename(d) != "manual" else None
+        for name, key in (("leaps-closed.json", "longs"), ("spreads-closed.json", "spreads")):
+            doc = _read(os.path.join(d, name))
+            for rec in (doc.get("closed") or [] if isinstance(doc, dict) else []):
+                aid = (rec.get("accountId") or only) if isinstance(rec, dict) else None
+                if aid:
+                    out.setdefault(aid, {"longs": [], "spreads": []})[key].append(rec)
+    return out
+
+
 def load_context(data_dir: str) -> dict:
     """Everything the rules need, read fresh. Missing files are None."""
     return {
@@ -121,6 +155,12 @@ def load_context(data_dir: str) -> dict:
         "report": _read(os.path.join(data_dir, "am_report.json")),
         "vix": _read(os.path.join(data_dir, "vix.json")),
         "settings": _read(os.path.join(data_dir, "quant-settings.json")),
+        # The Hedge Desk's inputs, for the playbook: chains and VIX futures from the bridge and
+        # from Sensa Market, what the user set by hand on the Hedge page, and the closed hedges.
+        "desk": _read(os.path.join(data_dir, "hedge-desk.json")),
+        "deskSensa": _read(os.path.join(data_dir, "hedge-desk-sensa.json")),
+        "hedgeSettings": _read(os.path.join(data_dir, "hedge-settings.json")),
+        "closed": load_closed(data_dir),
     }
 
 
@@ -386,10 +426,12 @@ def _replacement(o: dict, picks: list, acct: dict, cap: dict) -> dict | None:
     return None
 
 
-def hedge_lots(acct: dict) -> list[dict]:
-    """The account's hedge: standalone long puts on the hedge symbol (a spread's long leg is not a hedge)."""
-    return [o for o in acct["options"] if o["symbol"] == H["sym"] and o["optionType"] == "put" and o["side"] == "long"
-            and (o.get("kind") or "other") in ("leap-put-hedge", "other")]
+def hedge_lots(acct: dict, today: date | None = None) -> list[dict]:
+    """The account's long-dated hedge: puts on the hedge symbol held on their own and bought
+    five months out or more. A spread's long leg is not it, and neither is one of the
+    playbook's two-to-three-month puts on the same fund."""
+    today = today or date.today()
+    return [o for o in acct["options"] if o.get("symbol") == H["sym"] and playbook.long_dated(o, today)]
 
 
 def hedge_high(ctx: dict, acct_id: str, acct: dict, tpv: float) -> float:
@@ -409,29 +451,53 @@ def hedge_high(ctx: dict, acct_id: str, acct: dict, tpv: float) -> float:
 
 
 def hedge_suggestions(ctx: dict, acct_id: str, acct: dict, cap: dict, vix: float | None, today: date, entries: bool) -> list[dict]:
-    """Exits every pass (2.5x cost, or inside 60 days of expiry); a buy in the entry
-    window when the account is near its high with cheap vol and a real book."""
+    """Exits every pass (the ladder: 30% at 2x cost, 30% at 2.5x, the rest at 3x; or inside
+    60 days of expiry); a buy in the entry window when the account is near its high with
+    cheap vol and a real book."""
     if not H["on"]:
         return []
     out: list[dict] = []
-    lots = hedge_lots(acct)
+    lots = hedge_lots(acct, today)
+    # The ladder is measured on the whole hedge, against the most contracts it has held
+    # (kept in the trader's state), and each piece is taken from every lot in proportion.
+    st = ctx.setdefault("pb", {}).setdefault(acct_id, {})
+    held = sum(int(o["qty"]) for o in lots)
+    cost = sum(float(o.get("entryPerShare") or 0) * MULT * o["qty"] for o in lots)
+    value = sum(float(o.get("mark") or 0) * MULT * o["qty"] for o in lots)
+    ratio = value / cost if cost > 0 else 0.0
+    sell, tag, why = 0, "", ""
+    if not lots:
+        st.pop("base", None)
+    else:
+        q0 = max(int((st.get("base") or {}).get("q0") or 0), held)
+        st["base"] = {"q0": q0}
+        piece, sold = max(1, round(0.3 * q0)), q0 - held
+        steps = f"30% goes at {H['t1']:g}×, 30% at {H['t2']:g}×, the rest at {H['t3']:g}×"
+        if not H["ladder"]:
+            if ratio >= H["tp"]:
+                sell, tag, why = held, "tp", f"worth {ratio:.1f}× its cost (the rule sells at {H['tp']:g}×)"
+        elif ratio >= H["t3"]:
+            sell, tag, why = held, "t3", f"worth {ratio:.1f}× its cost: the rest of it goes at {H['t3']:g}×"
+        elif ratio >= H["t2"] and sold < 2 * piece:
+            sell, tag, why = min(held, 2 * piece - sold), "t2", f"worth {ratio:.1f}× its cost ({steps})"
+        elif ratio >= H["t1"] and sold < piece:
+            sell, tag, why = min(held, piece - sold), "t1", f"worth {ratio:.1f}× its cost ({steps})"
     for o in lots:
-        entry = float(o.get("entryPerShare") or 0)
         mark = float(o.get("mark") or 0)
         dte = _dte(o["expiration"], today)
-        ratio = mark / entry if entry > 0 else 0.0
-        why = None
-        if entry > 0 and ratio >= H["tp"]:
-            why = f"worth {ratio:.1f}× its {entry:.2f} cost (the rule sells at {H['tp']:g}×)"
-        elif 0 <= dte <= H["closeDte"]:
-            why = f"{dte} days from expiry (the rule closes inside {H['closeDte']})"
-        if why:
-            out.append({"key": f"hedge-close|{o['symbol']}|{o['strike']}|{o['expiration']}", "kind": "hedge-close", "symbol": o["symbol"],
-                        "strike": o["strike"], "expiration": o["expiration"], "qty": o["qty"], "price": round(mark, 2),
-                        "title": f"Sell {o['qty']} × {o['symbol']} ${o['strike']:g} put ({o['expiration'][5:]}) — hedge",
-                        "detail": f"The portfolio hedge is {why}; sell near {mark:.2f} for {_money(mark * MULT * o['qty'])}. "
-                                  f"Nothing is rebought until the account makes a new high.",
-                        "amount": round(mark * MULT * o["qty"], 2), "rule": "hedge exit"})
+        n, t, reason = 0, tag, why
+        if 0 <= dte <= H["closeDte"]:
+            n, t, reason = int(o["qty"]), "dte", f"{dte} days from expiry (the rule closes inside {H['closeDte']})"
+        elif sell > 0:
+            n = int(o["qty"]) if sell >= held else min(int(o["qty"]), max(1, round(o["qty"] * sell / held)))
+        if n < 1:
+            continue
+        out.append({"key": f"hedge-close|{o['symbol']}|{o['strike']}|{o['expiration']}|{t}", "kind": "hedge-close", "symbol": o["symbol"],
+                    "strike": o["strike"], "expiration": o["expiration"], "qty": n, "price": round(mark, 2),
+                    "title": f"Sell {n} × {o['symbol']} ${o['strike']:g} put ({o['expiration'][5:]}) — hedge",
+                    "detail": f"The portfolio hedge is {reason}; sell {n} of {o['qty']} near {mark:.2f} for {_money(mark * MULT * n)}. "
+                              f"Nothing is rebought until the account makes a new high.",
+                    "amount": round(mark * MULT * n, 2), "rule": "hedge exit"})
     tpv = float((acct.get("summary") or {}).get("totalValue") or 0)
     if tpv <= 0:
         return out
@@ -468,8 +534,9 @@ def hedge_suggestions(ctx: dict, acct_id: str, acct: dict, cap: dict, vix: float
                 "detail": (f"The account is {standing} ({_money(tpv)} vs {_money(high)}) with the VIX at {vix:g} and {invested * 100:.0f}% invested: "
                            f"the rule holds {H['sym']} puts ~{H['otm'] * 100:.0f}% below spot ({spot:,.2f}), {H['dteLo']}–{H['dteHi']} days out, "
                            f"covering {H['frac'] * 100:.0f}% of the {_money(comm)} committed" + (f" ({_money(live)} already on)" if live else "")
-                           + f". Cost {_money(ask * MULT * n)} at the {ask:.2f} ask. Sell the lot at {H['tp']:g}× cost or {H['closeDte']} days before expiry; "
-                           f"buy again only after the next new high."),
+                           + f". Cost {_money(ask * MULT * n)} at the {ask:.2f} ask. "
+                           + (f"Sell 30% at {H['t1']:g}× cost, 30% at {H['t2']:g}× and the rest at {H['t3']:g}×" if H["ladder"] else f"Sell the lot at {H['tp']:g}× cost")
+                           + f", or {H['closeDte']} days before expiry; buy again only after the next new high."),
                 "amount": round(ask * MULT * n, 2), "rule": "hedge at highs"})
     return out
 
@@ -493,6 +560,7 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     cap = {"maxPerTicker": sz["maxPerTicker"], "tickerBand": sz["tickerBand"], **cap}
     today = today or date.today()
     out: list[dict] = []
+    mkt = ctx.get("market") or playbook.market(ctx)
 
     # The scan's candidates under the STUDY's rule, in queue order: names without a
     # report inside the put's life first, then by rank() (yield, then symbol, break ties).
@@ -541,6 +609,13 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     out += hedged
     cap = {**cap, "freeCash": cap["freeCash"] - sum(s["amount"] for s in hedged if s["kind"] == "hedge")}
 
+    # 1c. The playbook's hedge book on top of it: its cash-in ladder every pass, its buys in
+    #     the entry window, paid for before the new puts are sized.
+    tpv = float((acct.get("summary") or {}).get("totalValue") or 0)
+    pb = playbook.suggestions({**ctx, "market": mkt}, acct_id, acct, cap, hedge_high(ctx, acct_id, acct, tpv) if tpv > 0 else 0.0, today, entries)
+    out += pb
+    cap = {**cap, "freeCash": cap["freeCash"] - sum(s["amount"] for s in pb if s["kind"] == "hedge")}
+
     if not entries:
         for s in out:
             s["accountId"] = acct_id
@@ -551,6 +626,12 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     # rank 65+, 3 at rank 80+ — until the cash or every
     # name's room is used. Plenty of cash: everyone fills to the cap as before;
     # short cash: the better trades get it first, still spread over several names.
+    # The playbook's exposure ceiling (backtest run 148): no new put while the account already
+    # acts like more stock than the VXN zone allows. Each contract handed out adds its delta.
+    ceil = playbook.ceiling(mkt.get("vxn")) if playbook.CEILING_ON else 1.0
+    expo = playbook.real_exposure(acct, CASH_EQUIVALENTS) if ceil < 1.0 else 0.0
+    acct_value = float(cap.get("totalValue") or 0)
+    capped = False
     alloc: dict[str, int] = {}
     spent = 0.0
     progress = True
@@ -559,11 +640,15 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
         for _, row, p, rk in picks:
             sym = row["sym"]
             for _ in range(rk["perRound"]):
+                if ceil < 1.0 and acct_value > 0 and expo / acct_value >= ceil:
+                    capped = True
+                    break
                 f = fit(p, sym, acct, {**cap, "freeCash": cap["freeCash"] - spent}, spent, alloc.get(sym, 0) * p["collateral"], stretch=sym not in alloc)
                 if f["contracts"] < 1 or f["full"]:
                     break
                 alloc[sym] = alloc.get(sym, 0) + 1
                 spent += p["collateral"]
+                expo += abs(float(p.get("delta") or 0.3)) * float(row.get("price") or p["strike"]) * MULT
                 progress = True
     for _, row, p, rk in picks:
         n = alloc.get(row["sym"], 0)
@@ -649,6 +734,13 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
                     "rule": "LEAPS on shares"})
 
     # 5. Notes: outside the rules.
+    if capped:
+        out.append({"key": "note|ceiling", "kind": "note", "symbol": "—",
+                    "title": f"Exposure ceiling: no more new puts at VXN {mkt['vxn']:.1f}",
+                    "detail": f"The account acts like {_money(expo)} of stock (shares, sold puts and long calls at their delta, less covered calls), "
+                              f"{expo / acct_value * 100:.0f}% of its {_money(acct_value)}. With VXN at {mkt['vxn']:.1f} the playbook's ceiling is {ceil * 100:.0f}%, "
+                              f"so puts that would add to it wait. The ceiling is 70% under VXN 15, 80% under 19, 95% under 25, and none above.",
+                    "amount": round(expo, 2), "rule": "exposure ceiling"})
     if cap["freeCash"] < 0:
         out.append({"key": "note|cash", "kind": "note", "symbol": "—",
                     "title": f"Collateral exceeds cash by {_money(-cap['freeCash'])}",

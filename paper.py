@@ -20,6 +20,11 @@ applies to the live account, but to this one, and books the trades itself:
                 premium); an in-the-money call is called away at the strike;
                 each writes the matching closed record
 
+  * hedges    -> the long-dated SMH puts and the playbook's puts are long put rows paid
+                for from cash; a playbook put spread is two rows sharing a pair id,
+                paid for at its debit, sold or settled as one position; each sale
+                writes data/manual/leaps-closed.json or spreads-closed.json
+
 So the account's value, open P/L, realized P/L and history all appear in the
 dashboard like any other account, filtered to Auto Trader. The dashboard's
 Trader page shows the trade log (data/trader-paper.json). Nothing here touches
@@ -126,7 +131,7 @@ def _synthetic(acct: dict) -> dict:
 def credits(acct: dict) -> float:
     """Premium collected on the open short options. In the manual model it lives in
     the options' P/L, not in `cash`; at a broker it is cash, and the backtest spent it."""
-    return sum(p["premium"] * MULT * p["qty"] for p in acct["positions"] if p.get("type") == "option" and p.get("side") == "short")
+    return sum(p["premium"] * MULT * p["qty"] for p in acct["positions"] if p.get("type") == "option" and p.get("side") == "short" and not p.get("pair"))
 
 
 def capacity(acct: dict, snap_acct: dict | None, vix: float | None, sz: dict | None = None) -> dict:
@@ -138,7 +143,7 @@ def capacity(acct: dict, snap_acct: dict | None, vix: float | None, sz: dict | N
     total = float(((snap_acct or {}).get("summary") or {}).get("totalValue") or acct["cash"])
     margin = suggest.vix_margin(vix if sz["vixMargin"] else None)
     extra = sz["extraMargin"]
-    collateral = sum(p["strike"] * MULT * p["qty"] for p in acct["positions"] if p.get("type") == "option" and p.get("side") == "short" and p.get("optionType") == "put")
+    collateral = sum(p["strike"] * MULT * p["qty"] for p in acct["positions"] if p.get("type") == "option" and p.get("side") == "short" and p.get("optionType") == "put" and not p.get("pair"))
     free = float(acct["cash"]) + credits(acct) + margin * total + extra
     if sz["vixCash"]:
         free = max(0.0, free - suggest.vix_reserve(vix) * total)
@@ -189,8 +194,11 @@ def _closed_call(data_dir: str, o: dict, close_price: float, closed_at: str, out
     return rec
 
 
-def _closed_long(data_dir: str, o: dict, close_price: float, closed_at: str, outcome: str) -> dict:
-    """A long option round-trip -> leaps-closed.json (the dashboard's file for any long option)."""
+def _closed_long(data_dir: str, o: dict, close_price: float, closed_at: str, outcome: str, qty: int | None = None) -> dict:
+    """A long option round-trip -> leaps-closed.json (the dashboard's file for any long option).
+    `qty` books part of the lot (a ladder's piece); the record then gets an id of its own."""
+    part = qty is not None and qty < o["qty"]
+    o = {**o, "qty": qty, "id": f"{o['id']}-{_new_id()[-6:]}"} if part else o
     cost = o["premium"] * MULT * o["qty"]
     proceeds = close_price * MULT * o["qty"]
     days = _days(o.get("openedAt"), closed_at)
@@ -201,6 +209,22 @@ def _closed_long(data_dir: str, o: dict, close_price: float, closed_at: str, out
            "contracts": o["qty"], "entryPerShare": _r2(o["premium"]), "costBasis": _r2(cost), "proceeds": _r2(proceeds),
            "realizedPnl": _r2(realized), "outcome": outcome, "daysHeld": days, "returnPct": _r4(ret), "annualized": _r4(ret * 365 / days)}
     _append_closed(data_dir, "leaps-closed.json", rec)
+    return rec
+
+
+def _closed_spread(data_dir: str, lg: dict, sh: dict, qty: int, close_per_share: float, closed_at: str, outcome: str) -> dict:
+    """A bought spread's round-trip -> spreads-closed.json, in the dashboard's shape."""
+    debit = (lg["premium"] - sh["premium"]) * MULT * qty
+    back = close_per_share * MULT * qty
+    days = _days(lg.get("openedAt"), closed_at)
+    realized = back - debit
+    ret = realized / debit if debit > 0 else 0.0
+    rec = {"id": f"manual:{lg['id']}-{_new_id()[-6:]}", "symbol": lg["symbol"], "name": f"{lg['symbol']} · {LABEL}", "accountId": PAPER_ID,
+           "optionType": lg["optionType"], "shortStrike": sh["strike"], "longStrike": lg["strike"], "width": _r2(abs(lg["strike"] - sh["strike"])),
+           "expiration": lg["expiration"], "openedAt": lg.get("openedAt") or closed_at, "closedAt": closed_at, "contracts": qty, "isCredit": False,
+           "netCreditPerShare": _r2(sh["premium"] - lg["premium"]), "netOpen": _r2(-debit), "netClose": _r2(back), "realizedPnl": _r2(realized),
+           "maxRisk": _r2(debit), "outcome": outcome, "daysHeld": days, "returnOnRisk": _r4(ret), "annualized": _r4(ret * 365 / days)}
+    _append_closed(data_dir, "spreads-closed.json", rec)
     return rec
 
 
@@ -240,8 +264,35 @@ def settle_expired(data_dir: str, acct: dict, snap_acct: dict | None, today: dat
     out: list[dict] = []
     keep: list[dict] = []
     stocks = [p for p in acct["positions"] if p.get("type") == "stock"]
+    # A bought put spread (the playbook's) settles as one position: worth how far the price
+    # is under the bought strike, up to the width. Its sold leg is never assigned on its own.
+    pairs: dict[str, list[dict]] = {}
     for p in acct["positions"]:
-        if p.get("type") != "option" or p.get("expiration", "9999") >= today.isoformat():
+        if p.get("type") == "option" and p.get("pair"):
+            pairs.setdefault(p["pair"], []).append(p)
+    settled: set[int] = set()
+    for legs in pairs.values():
+        lg = next((x for x in legs if x["side"] == "long"), None)
+        sh = next((x for x in legs if x["side"] == "short"), None)
+        if not lg or not sh or lg.get("expiration", "9999") >= today.isoformat():
+            continue
+        px = _underlying(snap_acct, lg)
+        if px is None:
+            px = _underlying(snap_acct, sh)
+        if px is None:
+            continue  # no price yet: settle on a later pass
+        qty = int(min(lg["qty"], sh["qty"]))
+        each = max(0.0, min(lg["strike"] - px, lg["strike"] - sh["strike"]))
+        proceeds = each * MULT * qty
+        debit = (lg["premium"] - sh["premium"]) * MULT * qty
+        acct["cash"] += proceeds
+        _closed_spread(data_dir, lg, sh, qty, each, lg["expiration"], "expired" if proceeds <= 0 else ("closed_profit" if proceeds >= debit else "closed_loss"))
+        out.append(_entry("expired", f"{lg['symbol']} ${lg['strike']:g}/{sh['strike']:g} put spread expired at {px:.2f}: {'+' if proceeds else ''}{proceeds:,.0f}", proceeds - debit, when, symbol=lg["symbol"], book="playbook"))
+        settled.update((id(lg), id(sh)))
+    for p in acct["positions"]:
+        if id(p) in settled:
+            continue
+        if p.get("type") != "option" or p.get("pair") or p.get("expiration", "9999") >= today.isoformat():
             keep.append(p)
             continue
         px = _underlying(snap_acct, p)
@@ -298,18 +349,31 @@ def settle_expired(data_dir: str, acct: dict, snap_acct: dict | None, today: dat
 
 def _find_put(acct: dict, s: dict) -> dict | None:
     for p in acct["positions"]:
-        if p.get("type") == "option" and p["side"] == "short" and p["optionType"] == "put" and p["symbol"] == s["symbol"] \
+        if p.get("type") == "option" and not p.get("pair") and p["side"] == "short" and p["optionType"] == "put" and p["symbol"] == s["symbol"] \
                 and abs(float(p["strike"]) - float(s["strike"])) < 1e-6 and p["expiration"] == s["expiration"]:
             return p
     return None
 
 
-def _find_long_put(acct: dict, s: dict) -> dict | None:
+def _find_long_put(acct: dict, s: dict, lone: bool = False) -> dict | None:
+    """The long put a suggestion names. `lone` leaves out a spread's bought leg."""
     for p in acct["positions"]:
         if p.get("type") == "option" and p["side"] == "long" and p["optionType"] == "put" and p["symbol"] == s["symbol"] \
-                and abs(float(p["strike"]) - float(s["strike"])) < 1e-6 and p["expiration"] == s["expiration"]:
+                and abs(float(p["strike"]) - float(s["strike"])) < 1e-6 and p["expiration"] == s["expiration"] and not (lone and p.get("pair")):
             return p
     return None
+
+
+def _find_pair(acct: dict, s: dict) -> tuple[dict | None, dict | None]:
+    """Both legs of the bought put spread a suggestion names."""
+    for lg in acct["positions"]:
+        if lg.get("type") == "option" and lg.get("pair") and lg["side"] == "long" and lg["symbol"] == s["symbol"] \
+                and abs(float(lg["strike"]) - float(s["strike"])) < 1e-6 and lg["expiration"] == s["expiration"]:
+            sh = next((x for x in acct["positions"] if x.get("pair") == lg["pair"] and x["side"] == "short"
+                       and abs(float(x["strike"]) - float(s["shortStrike"])) < 1e-6), None)
+            if sh is not None:
+                return lg, sh
+    return None, None
 
 
 def apply(data_dir: str, acct: dict, suggestions: list[dict], today: date, when: str, traded_today: set[str] | None = None) -> list[dict]:
@@ -348,27 +412,81 @@ def apply(data_dir: str, acct: dict, suggestions: list[dict], today: date, when:
                                       "qty": s["qty"], "strike": s["strike"], "expiration": exp, "premium": s["price"], "openedAt": today.isoformat()})
             out.append(_entry("cc", f"Sold {s['qty']} × {s['symbol']} ${s['strike']:g} call ({exp}) at {s['price']:.2f}", s["price"] * MULT * s["qty"], when, symbol=s["symbol"], rule=s.get("rule")))
         elif k == "hedge":
-            if "hedge" in traded_today or _find_long_put(acct, s):
-                continue  # one hedge purchase a day; or the lot is already on (the bridge's view lagged a pass)
+            # The long-dated hedge buys once a day; each of the playbook's pieces once (by its key).
+            pb = s.get("book") == "playbook"
+            token = f"pb|{s['key']}" if pb else "hedge"
+            if token in traded_today or (not pb and _find_long_put(acct, s)):
+                continue  # already bought today; or the lot is already on (the bridge's view lagged a pass)
             cost = float(s["price"]) * MULT * s["qty"]
             if cost > acct["cash"] + credits(acct):
                 continue
-            traded_today.add("hedge")
-            acct["positions"].append({"id": _new_id(), "type": "option", "symbol": s["symbol"], "optionType": "put", "side": "long",
-                                      "qty": s["qty"], "strike": s["strike"], "expiration": s["expiration"], "premium": float(s["price"]), "openedAt": today.isoformat()})
+            traded_today.add(token)
+            base = {"type": "option", "symbol": s["symbol"], "optionType": "put", "qty": s["qty"], "expiration": s["expiration"],
+                    "openedAt": today.isoformat(), **({"book": "playbook"} if pb else {})}
+            spread = s.get("shortStrike") is not None
+            what = f"${s['strike']:g}/{s['shortStrike']:g} put spread" if spread else f"${s['strike']:g} put"
+            # A playbook contract already on the book (bought on an earlier day) takes the new
+            # contracts into the same rows at the average price, so each contract stays one position.
+            held = [x for x in (_find_pair(acct, s) if spread else (_find_long_put(acct, s, lone=True),)) if x is not None] if pb else []
+            added = len(held) == (2 if spread else 1) and all(x.get("book") == "playbook" for x in held)
+            if added:
+                for leg, px in zip(held, (float(s["longPrice"]), float(s["shortPrice"])) if spread else (float(s["price"]),)):
+                    leg["premium"] = _r4((leg["premium"] * leg["qty"] + px * s["qty"]) / (leg["qty"] + s["qty"]))
+                    leg["qty"] += s["qty"]
+                rows = held
+            elif spread:
+                # A put spread: two rows that share a pair id. The bridge prices them as one vertical.
+                pair = _new_id()
+                rows = [{**base, "id": _new_id(), "side": "long", "strike": s["strike"], "premium": float(s["longPrice"]), "pair": pair},
+                        {**base, "id": _new_id(), "side": "short", "strike": s["shortStrike"], "premium": float(s["shortPrice"]), "pair": pair}]
+                acct["positions"] += rows
+            else:
+                rows = [{**base, "id": _new_id(), "side": "long", "strike": s["strike"], "premium": float(s["price"])}]
+                acct["positions"] += rows
             acct["cash"] -= cost
-            out.append(_entry("hedge", f"Bought {s['qty']} × {s['symbol']} ${s['strike']:g} put ({s['expiration']}) at {s['price']:.2f} — hedge", -cost, when, symbol=s["symbol"], rule=s.get("rule")))
+            out.append(_entry("hedge", f"Bought {s['qty']} × {s['symbol']} {what} ({s['expiration']}) at {s['price']:.2f} — {'playbook ' if pb else ''}hedge", -cost, when,
+                              symbol=s["symbol"], rule=s.get("rule"), key=s["key"], rows=[r["id"] for r in rows], **({"book": "playbook"} if pb else {}), **({"added": True} if pb and added else {})))
         elif k == "hedge-close":
-            p = _find_long_put(acct, s)
-            if not p:
+            # A ladder sells in pieces: each piece (its key names the step) is booked once.
+            token = f"sold|{s['key']}"
+            if token in traded_today:
                 continue
             price = float(s["price"])
-            proceeds = price * MULT * p["qty"]
-            realized = proceeds - p["premium"] * MULT * p["qty"]
+            if s.get("shortStrike") is not None:
+                lg, sh = _find_pair(acct, s)
+                if lg is None or sh is None:
+                    continue
+                n = int(min(s["qty"], lg["qty"], sh["qty"]))
+                if n < 1:
+                    continue
+                proceeds = price * MULT * n
+                realized = proceeds - (lg["premium"] - sh["premium"]) * MULT * n
+                _closed_spread(data_dir, lg, sh, n, price, today.isoformat(), "closed_profit" if realized >= 0 else "closed_loss")
+                whole = n >= lg["qty"]
+                lg["qty"] -= n
+                sh["qty"] -= n
+                what = f"${lg['strike']:g}/{sh['strike']:g} put spread"
+                sym = lg["symbol"]
+            else:
+                p = _find_long_put(acct, s, lone=True)
+                if not p:
+                    continue
+                n = int(min(s["qty"], p["qty"]))
+                if n < 1:
+                    continue
+                proceeds = price * MULT * n
+                realized = proceeds - p["premium"] * MULT * n
+                whole = n >= p["qty"]
+                _closed_long(data_dir, p, price, today.isoformat(), "closed_profit" if realized >= 0 else "closed_loss", n)
+                p["qty"] -= n
+                what = f"${p['strike']:g} put"
+                sym = p["symbol"]
+            traded_today.add(token)
             acct["cash"] += proceeds
-            _closed_long(data_dir, p, price, today.isoformat(), "closed_profit" if realized >= 0 else "closed_loss")
-            acct["positions"] = [x for x in acct["positions"] if x is not p]
-            out.append(_entry("hedge-close", f"Sold {p['qty']} × {p['symbol']} ${p['strike']:g} put at {price:.2f} — hedge: {'+' if realized >= 0 else '−'}{abs(realized):,.0f}", realized, when, symbol=p["symbol"], rule=s.get("rule")))
+            acct["positions"] = [x for x in acct["positions"] if not (x.get("type") == "option" and x.get("qty", 0) <= 0)]
+            pb = s.get("book") == "playbook"
+            out.append(_entry("hedge-close", f"Sold {n} × {sym} {what} at {price:.2f} — {'playbook ' if pb else ''}hedge: {'+' if realized >= 0 else '−'}{abs(realized):,.0f}", realized, when,
+                              symbol=sym, rule=s.get("rule"), key=s["key"], **({"book": "playbook"} if pb else {}), **({} if whole else {"partial": True})))
     return out
 
 
@@ -396,8 +514,13 @@ def run(ctx: dict, data_dir: str, entries: bool, today: date, vix: float | None,
     cap = capacity(acct, snap_acct, vix, suggest.sizing(ctx, PAPER_ID))
     sug = suggest.build(ctx_paper, PAPER_ID, today=today, entries=entries, cap=cap)
     traded_today = {t.get("symbol") for t in trades if t.get("kind") == "csp" and str(t.get("at", ""))[:10] == today.isoformat()}
-    if any(t.get("kind") == "hedge" and str(t.get("at", ""))[:10] == today.isoformat() for t in trades):
-        traded_today.add("hedge")
+    for t in trades:   # what the hedges already did today: the day's one long-dated buy, each playbook piece, each ladder step
+        if str(t.get("at", ""))[:10] != today.isoformat():
+            continue
+        if t.get("kind") == "hedge":
+            traded_today.add(f"pb|{t.get('key')}" if t.get("book") == "playbook" else "hedge")
+        elif t.get("kind") == "hedge-close" and t.get("key"):
+            traded_today.add(f"sold|{t['key']}")
     trades += apply(data_dir, acct, [s for s in sug if s["kind"] in ("csp", "close", "cc", "hedge", "hedge-close")], today, when, traded_today)
     save_account(data_dir, acct)
 
@@ -430,7 +553,23 @@ def undo(data_dir: str, since: str, until: str | None = None) -> list[str]:
     for t in reversed(hit):  # newest first, so a close undone before the sale it followed
         kind, sym = t.get("kind"), t.get("symbol")
         text = t.get("text", "")
-        if kind in ("csp", "cc"):
+        if kind == "hedge" and t.get("book") == "playbook" and t.get("added"):
+            out.append(f"kept  {text} (added to a position already held, not undone)")
+            keep_ids.add(id(t))
+        elif kind == "hedge" and t.get("book") == "playbook":
+            ids = set(t.get("rows") or [])
+            rows = [p for p in acct["positions"] if p.get("id") in ids]
+            if not rows or len(rows) != len(ids):
+                out.append(f"skip  {text} (position no longer whole on the book)")
+                keep_ids.add(id(t))
+                continue
+            acct["positions"] = [p for p in acct["positions"] if p.get("id") not in ids]
+            acct["cash"] -= float(t.get("amount") or 0)   # the entry's amount is the cost, negative
+            out.append(f"undid {text}")
+        elif kind == "hedge-close" and (t.get("book") == "playbook" or t.get("partial")):
+            out.append(f"kept  {text} (a ladder sale, not undone)")
+            keep_ids.add(id(t))
+        elif kind in ("csp", "cc"):
             ot = "put" if kind == "csp" else "call"
             rows = [p for p in acct["positions"] if p.get("type") == "option" and p["side"] == "short" and p["optionType"] == ot and p["symbol"] == sym]
             row = max(rows, key=lambda p: p.get("openedAt") or "") if rows else None

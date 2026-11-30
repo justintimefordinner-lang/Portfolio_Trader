@@ -11,10 +11,27 @@ What it suggests:
   scan qualifies, sized to the account; covered calls on 100+ share lots with no call on; notes when a name is over its cap or
   collateral exceeds cash. When a slot opens the trader asks the bridge for a fresh scan and picks it up within seconds of it landing.
 - the portfolio hedge (backtested 2026-10-14): SMH puts ~10% below spot, 6–12 months out, notional half of committed capital,
-  bought when the account is at (within 5% of) its high — the best of the value history the bridge keeps — with the VIX under 20 and at least a quarter invested; held; sold when
-  the lot is worth 2.5× its cost or inside 60 days of expiry; nothing rebought until the next new high. Over 2022–2026 it lifted
-  the return from 46.9% to 47.6% a year, cut the worst drawdown from 35.8% to 31.1% and took the 2022 loss from 9.4% to 2.7%, for about 1.3% of
-  account value a year net (SMH fits a chip-heavy book; `HEDGE_SYM=QQQ` for a broader one). `TRADER_HEDGE=0` turns it off; `HEDGE_*` tunes it.
+  bought when the account is at (within 5% of) its high — the best of the value history the bridge keeps — with the VIX under 20 and at least a quarter invested; held; sold in
+  three pieces, 30% when the hedge is worth 2× its cost, 30% at 2.5× and the rest at 3×, or inside 60 days of expiry; nothing rebought until the
+  next new high. Through November 2026 the hedge took the strategy from 28.3% a year with a 56.0% worst drop to 30.0% and 46.3% sold whole at
+  2.5×, and to 31.8% and 46.0% sold in pieces (SMH fits a chip-heavy book; `HEDGE_SYM=QQQ` for a broader one). `TRADER_HEDGE=0` turns it off;
+  `HEDGE_*` tunes it; `HEDGE_LADDER=0` goes back to the whole lot at `HEDGE_TP`.
+- on top of that hedge, the client hedge playbook (`playbook.py`, the rules the dashboard's Hedge Desk reads): a dial with four settings (Calm,
+  Uneasy, Stressed, Crisis) set from VXN, VIX, the VIX curve and the drawdown; a quarterly budget by setting (1.75%, 2.5%, 0.75%, 0.25% of the
+  account) under a 5% yearly cap counted as net cost and a 3% limit on premium at risk; QQQ and SMH puts, put spreads and crisis spreads bought
+  in pieces (a third on each of three Fridays in Calm, two halves three days apart in Uneasy, a quarter on a day QQQ is down 1% in Stressed, one
+  floor put in Crisis), each with a skip line, priced from the chains in `data/hedge-desk.json` or `data/hedge-desk-sensa.json`; and a cash-in
+  ladder checked on every pass (a far put: 30% at 2×, 30% at 4×, the rest at VIX 40 or rolled 30 days out; a spread: half at 2×, all at 80% of
+  its width or VIX 40, rolled 10 days out while it is paying). A put bought five months out or more is the long-dated hedge above, not the
+  playbook's, and stays outside its budget. VIX call spreads are sized and described but not priced (there is no VIX option chain in the data
+  folder), so they arrive as a note. `TRADER_PLAYBOOK=0` turns the playbook off.
+- the playbook's exposure ceiling: no new short puts while the account already acts like more stock than the VXN zone allows (shares, sold puts
+  and long calls at their delta, less covered calls: 70% of the account under VXN 15, 80% under 19, 95% under 25, none above). A note says so
+  when it stops a put. `TRADER_CEILING=0` turns it off.
+
+The last two are the best run of the November 2026 study (run 148): the long-dated SMH hedge, the playbook on top and the exposure ceiling made
+31.5% a year with a 39.7% worst drop, against 30.0% and 46.3% for the SMH hedge alone. The playbook in place of the SMH hedge did worse than
+either. That run sold the SMH hedge whole at 2.5×; the three-piece exit was tested on the SMH hedge alone, not together with the playbook.
 
 Every account the dashboard shows gets its own run — each Schwab login, imported or hand-entered accounts — and each notification
 names the account it is for.
@@ -25,7 +42,8 @@ The dashboard's Trader page has a **Run now** button for a full pass any time, a
 `PAPER_CASH` (default $400,000). New puts and calls are booked as positions, closes at 50% and expiries (assignment, called away,
 expired) are settled with the bridge's prices, and each round-trip lands in the account's realized P&L, so the dashboard shows the
 strategy's paper record under that account. Entries follow the same hourly slots (one new put per name per day) or Run now.
-`TRADER_PAPER=0` turns it off.
+The hedges are traded too: long puts are paid for from cash, a playbook put spread is booked as two rows at its debit and sold or
+settled as one position, and each sale lands in the account's closed LEAPS or closed spreads. `TRADER_PAPER=0` turns it off.
 
 Each suggestion is pushed once (again after a day, or if the price moves 15%), and logged to `data/trade-suggestions.json`, which the
 dashboard's Trader page shows so you can mark each one good, bad or done.
