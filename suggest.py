@@ -612,9 +612,11 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     # 1c. The playbook's hedge book on top of it: its cash-in ladder every pass, its buys in
     #     the entry window, paid for before the new puts are sized.
     tpv = float((acct.get("summary") or {}).get("totalValue") or 0)
-    pb = playbook.suggestions({**ctx, "market": mkt}, acct_id, acct, cap, hedge_high(ctx, acct_id, acct, tpv) if tpv > 0 else 0.0, today, entries)
+    pb = playbook.suggestions({**ctx, "market": mkt}, acct_id, acct, hedge_high(ctx, acct_id, acct, tpv) if tpv > 0 else 0.0, today, entries)
     out += pb
-    cap = {**cap, "freeCash": cap["freeCash"] - sum(s["amount"] for s in pb if s["kind"] == "hedge")}
+    # Its pieces are small and bounded by its budget, so cash does not gate them; the puts
+    # below get what is left (never less than nothing because of a hedge not yet bought).
+    cap = {**cap, "freeCash": min(cap["freeCash"], max(0.0, cap["freeCash"] - sum(s["amount"] for s in pb if s["kind"] == "hedge")))}
 
     if not entries:
         for s in out:

@@ -532,7 +532,7 @@ def _join(rows: list[dict], items: list[dict]) -> list[dict]:
     return out
 
 
-def suggestions(ctx: dict, acct_id: str, acct: dict, cap: dict, high: float, today: date, entries: bool) -> list[dict]:
+def suggestions(ctx: dict, acct_id: str, acct: dict, high: float, today: date, entries: bool) -> list[dict]:
     """The playbook's sells (every pass) and buys (entry slots) for one account."""
     if not ON:
         return []
@@ -555,14 +555,13 @@ def suggestions(ctx: dict, acct_id: str, acct: dict, cap: dict, high: float, tod
     closed = (ctx.get("closed") or {}).get(acct_id) or {}
     not_hedges = set(((ctx.get("hedgeSettings") or {}).get("notHedges") or {}).get(acct_id) or [])
     bud = budget(setting, total, lots, spend(lots, closed, today, not_hedges)) if setting is not None else None
-    free = max(0.0, _f(cap.get("freeCash")))
 
     # 1. The cash-in ladder. A roll sells the hedge and, short of Crisis, buys a similar one
     #    further out with the dollars it cost; the budget pays only what the sale did not cover.
     for l in lots:
         q0 = max(int((seen.get(l["key"]) or {}).get("q0") or 0), l["qty"])
         seen[l["key"]] = {"q0": q0}
-        act = ladder(l, m.get("vix"), q0, rolls=entries)
+        act = ladder(l, m.get("vix"), q0, rolls=entries and fresh)   # no roll without a chain to price its other half
         if not act or act["qty"] < 1:
             continue
         each = l["value"] / (MULT * l["qty"])
@@ -600,13 +599,11 @@ def suggestions(ctx: dict, acct_id: str, acct: dict, cap: dict, high: float, tod
     why = f"The dial reads {NAMES[setting]}; this quarter's budget has {_money(bud['room'])} left" + (f" (held by {bud['limitedBy']})" if bud["limitedBy"] else "") + "."
     for kind, sym, dollars in buys:
         q = quote(kind, sym, chains.get(sym), dollars, today)
-        if not q or q["skipped"]:
+        # The budget is the only limit: like the backtest, a hedge is bought ahead of the day's
+        # new puts, which are then sized with what is left.
+        if not q or q["skipped"] or q["n"] < 1:
             continue
-        n = min(q["n"], int(free // (q["price"] * MULT)))
-        if n < 1:
-            continue
-        free -= q["price"] * MULT * n
-        items.append(_buy_row(q, n, setting, why))
+        items.append(_buy_row(q, q["n"], setting, why))
     if vpart > 0 and vmax:
         items.append({
             "key": f"note|pb-vix|{day}", "kind": "note", "book": "playbook", "symbol": "VIX",

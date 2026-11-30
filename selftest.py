@@ -469,6 +469,14 @@ def main() -> int:
     t_add = paper.apply(data, pacct, [{**s_far, "qty": 2, "price": 5.25, "longPrice": 5.25}], pday + timedelta(days=5), "2026-10-06T15:00:00+00:00", set())
     check("paper: more of a contract already held goes into the same row at the average price", len(pacct["positions"]) == 1 and pacct["positions"][0]["qty"] == 6 and abs(pacct["positions"][0]["premium"] - 4.5833) < 1e-4
           and abs(pacct["cash"] - (50_000 - 1_700 - 1_050)) < 0.01 and t_add[0].get("added"), f"{pacct['positions']} {pacct['cash']} {t_add}")
+    pacct["positions"], pacct["cash"] = [], 0
+    paper.apply(data, pacct, [s_far], pday, "2026-10-01T15:00:00+00:00", set())
+    check("paper: a playbook piece is bought on its budget, not on spare cash; cash dips and the next puts get less", len(pacct["positions"]) == 1 and abs(pacct["cash"] + 1_700) < 0.01, f"{pacct['positions']} {pacct['cash']}")
+    cz = pctx()
+    cz["snapshot"]["data"]["PB1"]["summary"].update(equityValue=1_000_000, cash=0)
+    cz["snapshot"]["data"]["PB1"]["equities"] = [{"symbol": "NVDA", "qty": 5000, "avgCost": 150, "price": 200}]
+    rz = suggest.build(cz, "PB1", today=pfri, entries=True)
+    check("a fully invested account still gets its playbook pieces, and no false 'collateral exceeds cash' note", len([s for s in rz if s["kind"] == "hedge" and s.get("book") == "playbook"]) == 3 and not any(s["key"] == "note|cash" for s in rz), str([(s["kind"], s["title"]) for s in rz]))
 
     print("playbook: a roll")
     far_q = {"id": "fq", "kind": "other", "symbol": "QQQ", "optionType": "put", "side": "long", "qty": 4, "strike": 600, "expiration": ex(28), "entryPerShare": 5.0, "mark": 4.0, "delta": -0.2, "underlyingPrice": 650, "openedAt": "2026-10-20"}

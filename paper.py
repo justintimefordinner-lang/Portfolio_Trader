@@ -418,8 +418,8 @@ def apply(data_dir: str, acct: dict, suggestions: list[dict], today: date, when:
             if token in traded_today or (not pb and _find_long_put(acct, s)):
                 continue  # already bought today; or the lot is already on (the bridge's view lagged a pass)
             cost = float(s["price"]) * MULT * s["qty"]
-            if cost > acct["cash"] + credits(acct):
-                continue
+            if not pb and cost > acct["cash"] + credits(acct):
+                continue  # the playbook's pieces are bounded by its budget instead: cash may dip, and the next puts are sized with less
             traded_today.add(token)
             base = {"type": "option", "symbol": s["symbol"], "optionType": "put", "qty": s["qty"], "expiration": s["expiration"],
                     "openedAt": today.isoformat(), **({"book": "playbook"} if pb else {})}
