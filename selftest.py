@@ -133,6 +133,24 @@ def main() -> int:
         {"dte": 5, "exp": soon, "strike": 235, "bid": 3.0, "mark": 3.0}]
     cc2 = next((s for s in suggest.build({**suggest.load_context(data), "snapshot": {**suggest.load_context(data)["snapshot"], "data": snap_cc["data"]}}, "ACC1", today=date.today()) if s["kind"] == "cc"), None)
     check("with every strike on file the call is the furthest one paying 0.5%/wk: 225, not the 0.30-delta 210", cc2 is not None and cc2["strike"] == 225 and cc2["price"] == 1.9, json.dumps(cc2)[:160] if cc2 else "none")
+
+    # A covered call that has given up 80% of its credit is bought back, when another call pays.
+    def with_call(mark: float, kind: str = "covered-call", quotes: bool = True) -> list[dict]:
+        d = json.loads(json.dumps(snap))
+        d["data"]["ACC1"]["options"].append({"id": "k", "kind": kind, "symbol": "AAPL", "optionType": "call", "side": "short", "qty": 2, "strike": 205, "expiration": soon,
+                                             "entryPerShare": 2.0, "mark": mark, "delta": 0.1, "theta": 0, "iv": 0.3, "breakeven": 0})
+        if not quotes:
+            d["data"]["ACC1"]["equities"][0]["coveredCalls"] = []
+        base = suggest.load_context(data)
+        return [s for s in suggest.build({**base, "snapshot": {**base["snapshot"], "data": d["data"]}}, "ACC1", today=date.today()) if s["kind"] in ("cc", "cc-close")]
+    bb = with_call(0.3)
+    check("a call 85% spent is bought back, and the 210 call is sold in its place, in that order",
+          [(s["kind"], s["strike"]) for s in bb] == [("cc-close", 205), ("cc", 210)] and bb[0]["price"] == 0.3 and bb[0]["qty"] == 2 and bb[0]["amount"] == 60.0
+          and bb[0]["rule"] == "call buy-back at 80%" and "85% of the 2.00 credit" in bb[0]["detail"] and "sell the $210 call (14d) at 2.40" in bb[0]["detail"]
+          and "after buying back" in bb[1]["detail"], str([(s["kind"], s.get("strike"), s["detail"][:120]) for s in bb]))
+    check("a call 75% spent stays on, and no second call is sold over it", with_call(0.5) == [], str(with_call(0.5)))
+    check("a spent call with nothing to replace it stays on", with_call(0.3, quotes=False) == [])
+    check("a spread's sold call is never bought back on its own", with_call(0.3, kind="call-spread") == [])
     under = json.loads(json.dumps(snap_cc))
     under["data"]["ACC1"]["equities"][0].update({"avgCost": 228, "price": 200})
     cc3 = next((s for s in suggest.build({**suggest.load_context(data), "snapshot": {**suggest.load_context(data)["snapshot"], "data": under["data"]}}, "ACC1", today=date.today()) if s["kind"] == "cc"), None)
@@ -486,6 +504,22 @@ def main() -> int:
     ry = suggest.build(cy, "HED", today=date.today(), entries=True)
     check("VXN 30: no ceiling, the puts are sized as before", bool([s for s in ry if s["kind"] == "csp"]) and not any(s["key"] == "note|ceiling" for s in ry))
     check("ceiling by VXN zone: 70% / 80% / 95% / none, and none without a reading", [playbook.ceiling(v) for v in (14.9, 18.9, 24.9, 25.0, None)] == [0.70, 0.80, 0.95, 1.0, 1.0])
+
+    print("paper account: call buy-back")
+    cacct = {"cash": 10_000.0, "positions": [
+        {"id": "st1", "type": "stock", "symbol": "AAPL", "qty": 200, "avgCost": 180, "openedAt": "2026-09-01"},
+        {"id": "cc1", "type": "option", "symbol": "AAPL", "optionType": "call", "side": "short", "qty": 2, "strike": 205, "expiration": soon, "premium": 2.0,
+         "openedAt": (date.today() - timedelta(days=10)).isoformat()}]}
+    s_bb = {"kind": "cc-close", "key": f"cc-close|AAPL|205|{soon}", "symbol": "AAPL", "strike": 205, "expiration": soon, "qty": 2, "price": 0.3, "rule": "call buy-back at 80%"}
+    s_new = {"kind": "cc", "key": "cc|AAPL|210|14", "symbol": "AAPL", "strike": 210, "qty": 2, "price": 2.4, "dte": 14, "rule": "covered call"}
+    t_bb = paper.apply(data, cacct, [s_bb, s_new], date.today(), "2026-10-01T15:00:00+00:00", set())
+    calls_on = [p for p in cacct["positions"] if p.get("optionType") == "call"]
+    crec = [r for r in json.load(open(os.path.join(data, "manual", "covered-closed.json")))["closed"] if r["id"] == "manual:cc1"]
+    check("paper: the spent call is bought back (+$340 to cash) and the new one sold in the same pass",
+          [t["kind"] for t in t_bb] == ["cc-close", "cc"] and abs(t_bb[0]["amount"] - 340) < 0.01 and abs(cacct["cash"] - 10_340) < 0.01
+          and len(calls_on) == 1 and calls_on[0]["strike"] == 210 and len(crec) == 1 and abs(crec[0]["realizedPnl"] - 340) < 0.01 and crec[0]["outcome"] == "closed_profit"
+          and abs(crec[0]["costToClose"] - 60) < 0.01, f"{t_bb} {cacct['cash']} {crec}")
+    check("paper: the same pair on a stale view books nothing more", not paper.apply(data, cacct, [s_bb, s_new], date.today(), "2026-10-01T15:15:00+00:00", set()) and len(cacct["positions"]) == 2)
 
     print("paper account: playbook trades")
     pacct = next(a for a in json.load(open(os.path.join(data, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)

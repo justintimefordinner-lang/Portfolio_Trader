@@ -404,6 +404,17 @@ def apply(data_dir: str, acct: dict, suggestions: list[dict], today: date, when:
             _closed_csp(data_dir, p, price, today.isoformat(), "closed_profit" if realized >= 0 else "closed_loss")
             acct["positions"] = [x for x in acct["positions"] if x is not p]
             out.append(_entry("close", f"Bought back {p['qty']} × {p['symbol']} ${p['strike']:g} put at {price:.2f}: {'+' if realized >= 0 else '−'}{abs(realized):,.0f}", realized, when, symbol=p["symbol"], rule=s.get("rule")))
+        elif k == "cc-close":
+            p = next((x for x in acct["positions"] if x.get("type") == "option" and not x.get("pair") and x["side"] == "short" and x["optionType"] == "call"
+                      and x["symbol"] == s["symbol"] and abs(float(x["strike"]) - float(s["strike"])) < 1e-6 and x["expiration"] == s["expiration"]), None)
+            if not p:
+                continue  # already bought back (the bridge's view lagged a pass)
+            price = float(s["price"])
+            realized = (p["premium"] - price) * MULT * p["qty"]
+            acct["cash"] += realized   # a call's credit reaches cash when it ends, as at expiry
+            _closed_call(data_dir, p, price, today.isoformat(), "closed_profit" if realized >= 0 else "closed_loss")
+            acct["positions"] = [x for x in acct["positions"] if x is not p]
+            out.append(_entry("cc-close", f"Bought back {p['qty']} × {p['symbol']} ${p['strike']:g} call at {price:.2f}: {'+' if realized >= 0 else '−'}{abs(realized):,.0f}", realized, when, symbol=p["symbol"], rule=s.get("rule")))
         elif k == "cc":
             if any(p.get("type") == "option" and p["side"] == "short" and p["optionType"] == "call" and p["symbol"] == s["symbol"] for p in acct["positions"]):
                 continue
@@ -521,7 +532,7 @@ def run(ctx: dict, data_dir: str, entries: bool, today: date, vix: float | None,
             traded_today.add(f"pb|{t.get('key')}" if t.get("book") == "playbook" else "hedge")
         elif t.get("kind") == "hedge-close" and t.get("key"):
             traded_today.add(f"sold|{t['key']}")
-    trades += apply(data_dir, acct, [s for s in sug if s["kind"] in ("csp", "close", "cc", "hedge", "hedge-close")], today, when, traded_today)
+    trades += apply(data_dir, acct, [s for s in sug if s["kind"] in ("csp", "close", "cc-close", "cc", "hedge", "hedge-close")], today, when, traded_today)
     save_account(data_dir, acct)
 
     opts = [p for p in acct["positions"] if p.get("type") == "option"]
@@ -595,6 +606,21 @@ def undo(data_dir: str, since: str, until: str | None = None) -> list[str]:
             acct["positions"].append({"id": rec["id"].split(":", 1)[1] if ":" in rec["id"] else _new_id(), "type": "option", "symbol": sym, "optionType": "put", "side": "short",
                                       "qty": rec["contracts"], "strike": rec["strike"], "expiration": rec["expiration"], "premium": rec["creditPerShare"], "openedAt": rec.get("openedAt")})
             acct["cash"] -= rec["collateral"] + rec["realizedPnl"]
+            out.append(f"undid {text}")
+        elif kind == "cc-close":
+            path = os.path.join(data_dir, MANUAL_DIR, "covered-closed.json")
+            doc = _read(path, None) or {"closed": []}
+            recs = [r for r in doc.get("closed", []) if r.get("symbol") == sym and r.get("accountId") == PAPER_ID and r.get("outcome") in ("closed_profit", "closed_loss")]
+            rec = max(recs, key=lambda r: r.get("closedAt") or "") if recs else None
+            if not rec:
+                out.append(f"skip  {text} (closed record not found)")
+                keep_ids.add(id(t))
+                continue
+            doc["closed"] = [r for r in doc["closed"] if r is not rec]
+            _write(path, doc)
+            acct["positions"].append({"id": rec["id"].split(":", 1)[1] if ":" in rec["id"] else _new_id(), "type": "option", "symbol": sym, "optionType": "call", "side": "short",
+                                      "qty": rec["contracts"], "strike": rec["strike"], "expiration": rec["expiration"], "premium": rec["creditPerShare"], "openedAt": rec.get("openedAt")})
+            acct["cash"] -= rec["realizedPnl"]
             out.append(f"undid {text}")
         elif kind == "hedge":
             rows = [p for p in acct["positions"] if p.get("type") == "option" and p["side"] == "long" and p["optionType"] == "put" and p["symbol"] == sym]

@@ -40,6 +40,10 @@ CASH_EQUIVALENTS = {"SWVXX", "SNVXX", "SNSXX", "SNOXX", "SWGXX", "SNAXX", "SGUXX
 R = {
     "closeAt": 0.5, "maxPerTicker": 0.10, "tickerBand": 0.05,
     "callMinDte": 7, "callMaxDte": 21, "callWeeklyMin": 0.005,
+    # A covered call that has given up this much of its credit is bought back, but only when the
+    # rule has another call to sell in its place (backtest 165: +2.3 points a year against never
+    # closing, same drawdown; at 90% it made no difference, so 80%).
+    "callBuyBack": 0.80,
 }
 # Who gets capital first (the user's picks, 2026-10-03). Every pick already pays
 # the 4% target; the score says how good a trade it is:
@@ -783,32 +787,59 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
         })
         break  # one per account: the best-ranked
 
-    # 3. Covered calls on 100+ shares with no call on.
+    # 3. Covered calls on 100+ shares with no call on. And a call that is on but has given up
+    #    80% of its credit: bought back and replaced, only when the rule has a call to replace it with.
     called = {o["symbol"] for o in acct["options"] if o["side"] == "short" and o["optionType"] == "call"}
     by_sym: dict[str, list[dict]] = {}
     for e in acct["equities"]:
         by_sym.setdefault(e["symbol"], []).append(e)
     for sym, lots in by_sym.items():
         shares = sum(e["qty"] for e in lots)
-        if shares < 100 or sym in called or sym in CASH_EQUIVALENTS:
+        if shares < 100 or sym in CASH_EQUIVALENTS:
             continue
         basis = sum(e["qty"] * e["avgCost"] for e in lots) / shares
+        spent_calls: list[dict] = []
+        if sym in called:
+            on = [o for o in acct["options"] if o["symbol"] == sym and o["side"] == "short" and o["optionType"] == "call"]
+            # Only the plain case: every call sold on the name is a covered call, and every one is spent.
+            if any(o.get("kind") != "covered-call" or not o.get("entryPerShare") or o.get("mark") is None
+                   or _dte(o["expiration"], today) <= 0
+                   or (o["entryPerShare"] - o["mark"]) / o["entryPerShare"] < R["callBuyBack"] for o in on):
+                continue
+            spent_calls = on
         # Every strike the bridge priced (callChain) when it sent them, as the backtest searched the
         # whole chain; its four 0.30-delta rows otherwise. Those four sit below cost once the
         # shares are under water, which left such shares with no call at all.
         quotes = next((e.get("callChain") for e in lots if e.get("callChain")), None) or lots[0].get("coveredCalls") or []
         ladder = [c for c in quotes if c.get("mark") and R["callMinDte"] <= c["dte"] <= R["callMaxDte"] and c["strike"] >= basis]
         ok = [c for c in ladder if (c["mark"] / basis) / (c["dte"] / 7) >= R["callWeeklyMin"]]
+        # A replacement is another contract, never the spent call itself.
+        ok = [c for c in ok if not any(abs(c["strike"] - o["strike"]) < 1e-6 and (c.get("exp") == o["expiration"] if c.get("exp") else c["dte"] == _dte(o["expiration"], today))
+                                       for o in spent_calls)]
         if not ok:
             continue
         top = max(c["strike"] for c in ok)
         pick = max((c for c in ok if c["strike"] == top), key=lambda c: (c["mark"] / basis) / (c["dte"] / 7))
         n = int(shares // 100)
+        for o in spent_calls:
+            px = max(0.01, round(float(o["mark"]), 2))
+            captured = (o["entryPerShare"] - o["mark"]) / o["entryPerShare"]
+            out.append({
+                "key": f"cc-close|{sym}|{o['strike']}|{o['expiration']}",
+                "kind": "cc-close", "symbol": sym, "strike": o["strike"], "expiration": o["expiration"], "qty": o["qty"], "price": px,
+                "title": f"Buy back {o['qty']} × {sym} ${o['strike']:g} call ({o['expiration'][5:]})",
+                "detail": (f"{round(captured * 100)}% of the {o['entryPerShare']:.2f} credit is in with {_dte(o['expiration'], today)} days left; buy back near {px:.2f} "
+                           f"and sell the ${pick['strike']:g} call ({pick['dte']}d) at {pick['mark']:.2f} in its place. "
+                           f"The rule buys a call back at {round(R['callBuyBack'] * 100)}% only when another one pays {R['callWeeklyMin'] * 100:.1f}% of basis a week."),
+                "amount": round(px * MULT * o["qty"], 2),
+                "rule": f"call buy-back at {round(R['callBuyBack'] * 100)}%",
+            })
         out.append({
             "key": f"cc|{sym}|{pick['strike']}|{pick['dte']}",
             "kind": "cc", "symbol": sym, "strike": pick["strike"], "qty": n, "price": pick["mark"], "dte": pick["dte"],
             "title": f"Sell {n} × {sym} ${pick['strike']:g} call, {pick['dte']}d",
-            "detail": f"Furthest strike at or above your ${basis:.2f} basis paying {(pick['mark'] / basis) / (pick['dte'] / 7) * 100:.2f}% of basis a week ({pick['mark']:.2f} × 100 × {n}).",
+            "detail": (f"Furthest strike at or above your ${basis:.2f} basis paying {(pick['mark'] / basis) / (pick['dte'] / 7) * 100:.2f}% of basis a week ({pick['mark']:.2f} × 100 × {n})."
+                       + (" Sell it after buying back the call that is on now." if spent_calls else "")),
             "amount": round(pick["mark"] * MULT * n, 2),
             "rule": "covered call",
             **({"expiration": pick["exp"]} if pick.get("exp") else {}),   # the full list carries the real date

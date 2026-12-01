@@ -18,6 +18,9 @@ What it suggests:
   playbook on top (30.3% against 31.5%), so it is off; `HEDGE_LADDER=1` turns it on. `TRADER_HEDGE=0` turns the hedge off; `HEDGE_*` tunes it.
 - covered calls are picked from every strike the bridge prices 7–21 days out (`callChain` on each 100-share holding): the furthest one at or
   above cost still paying 0.5% of cost a week, as the backtest picked it. Without that list (an older bridge) the four 0.30-delta rows are used.
+- a covered call that has given up 80% of its credit is bought back and replaced, but only when that same pick finds another call to sell
+  (backtest 165: 34.1% a year against 31.9% for never closing, same drawdown; buying back at 90% made no difference). With nothing to
+  replace it, the call stays on to expiry. Checked with the entries, not on the 15-minute close checks.
 - on top of that hedge, the client hedge playbook (`playbook.py`, the rules the dashboard's Hedge Desk reads): a dial with four settings (Calm,
   Uneasy, Stressed, Crisis) set from VXN, VIX, the VIX curve and the drawdown; a quarterly budget by setting (1.75%, 2.5%, 0.75%, 0.25% of the
   account) under a 5% yearly cap counted as net cost and a 3% limit on premium at risk; QQQ and SMH puts, put spreads and crisis spreads bought

@@ -80,7 +80,7 @@ ACCOUNTS = [a.strip() for a in (os.environ.get("TRADER_ACCOUNTS") or "").split("
 RESEND_AFTER_SEC = 24 * 3600
 RESEND_MOVE_PCT = 15.0
 KEEP = 300  # suggestions kept in the file
-ENTRY_KINDS = ("csp", "cc", "hedge", "note")
+ENTRY_KINDS = ("csp", "cc", "cc-close", "hedge", "note")
 HWM_FILE = os.path.join(STATE_DIR, "hwm.json")  # {account id: {"high": dollars, "at": iso}}: the hedge rule's high-water marks
 PB_FILE = os.path.join(STATE_DIR, "playbook.json")  # per account: the hedge ladders' lot sizes and the playbook's pacing (which round, which half)
 
