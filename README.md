@@ -11,11 +11,13 @@ What it suggests:
   scan qualifies, sized to the account; covered calls on 100+ share lots with no call on; notes when a name is over its cap or
   collateral exceeds cash. When a slot opens the trader asks the bridge for a fresh scan and picks it up within seconds of it landing.
 - the portfolio hedge (backtested 2026-10-14): SMH puts ~10% below spot, 6–12 months out, notional half of committed capital,
-  bought when the account is at (within 5% of) its high — the best of the value history the bridge keeps — with the VIX under 20 and at least a quarter invested; held; sold in
-  three pieces, 30% when the hedge is worth 2× its cost, 30% at 2.5× and the rest at 3×, or inside 60 days of expiry; nothing rebought until the
-  next new high. Through November 2026 the hedge took the strategy from 28.3% a year with a 56.0% worst drop to 30.0% and 46.3% sold whole at
-  2.5×, and to 31.8% and 46.0% sold in pieces (SMH fits a chip-heavy book; `HEDGE_SYM=QQQ` for a broader one). `TRADER_HEDGE=0` turns it off;
-  `HEDGE_*` tunes it; `HEDGE_LADDER=0` goes back to the whole lot at `HEDGE_TP`.
+  bought when the account is at (within 5% of) its high — the best of the value history the bridge keeps — with the VIX under 20 and at least a quarter invested; held; the whole
+  lot sold when it is worth 2.5× its cost, or inside 60 days of expiry; nothing rebought until the next new high. Through November 2026 the
+  hedge took the strategy from 28.3% a year with a 56.0% worst drop to 30.0% and 46.3% (SMH fits a chip-heavy book; `HEDGE_SYM=QQQ` for a
+  broader one). Selling it in three pieces (30% at 2×, 30% at 2.5×, the rest at 3×) did better for the hedge alone (31.8%) but worse with the
+  playbook on top (30.3% against 31.5%), so it is off; `HEDGE_LADDER=1` turns it on. `TRADER_HEDGE=0` turns the hedge off; `HEDGE_*` tunes it.
+- covered calls are picked from every strike the bridge prices 7–21 days out (`callChain` on each 100-share holding): the furthest one at or
+  above cost still paying 0.5% of cost a week, as the backtest picked it. Without that list (an older bridge) the four 0.30-delta rows are used.
 - on top of that hedge, the client hedge playbook (`playbook.py`, the rules the dashboard's Hedge Desk reads): a dial with four settings (Calm,
   Uneasy, Stressed, Crisis) set from VXN, VIX, the VIX curve and the drawdown; a quarterly budget by setting (1.75%, 2.5%, 0.75%, 0.25% of the
   account) under a 5% yearly cap counted as net cost and a 3% limit on premium at risk; QQQ and SMH puts, put spreads and crisis spreads bought

@@ -20,8 +20,10 @@ The rules (the wheel study's combo 87 with 0.75-delta LEAPS):
     strike still paying 0.5% of basis a week (from the bridge's ladder)
   * on 100+ shares with no long call: a note to buy a ~0.75Δ ~450-day LEAPS
   * notes: a name over its cap, collateral beyond cash and the VIX allowance
-  * the portfolio hedge (H below): SMH puts bought at highs, sold in three pieces (30% at 2x,
-    30% at 2.5x, the rest at 3x) or 60 days out
+  * on 100+ shares the call comes from the bridge's full list of strikes (`callChain`) when it
+    is there, as the backtest searched every strike; else from its four 0.30-delta rows
+  * the portfolio hedge (H below): SMH puts bought at highs, the whole lot sold at 2.5x its
+    cost or 60 days out
   * on top of it, the client hedge playbook (playbook.py): a dial, a budget, QQQ / SMH puts
     and put spreads, a cash-in ladder; and its exposure ceiling on new puts
 """
@@ -58,12 +60,13 @@ RANK = {
 # The portfolio hedge (backtested 2026-10-14, runs 125 and 133): SMH puts ~10% below spot,
 # 6-12 months out (SMH tracks a chip-heavy book; QQQ did less), notional half of committed, bought when the account is
 # at (within 5% of) its high with the VIX under 20 and at least a quarter invested;
-# held; sold in three pieces (30% at 2x its cost, 30% at 2.5x, the rest at 3x: run 160 of
-# the 2026-11-30 study, 31.8% a year against 30.0% for the whole lot at 2.5x through Nov 2026)
-# or inside 60 days of expiry; nothing is rebought until the next high. Env overrides:
+# held; the whole lot sold at 2.5x its cost or inside 60 days of expiry; nothing is rebought
+# until the next high. Selling in three pieces (30% at 2x, 30% at 2.5x, the rest at 3x) won
+# for the SMH puts alone (run 160: 31.8% a year against 30.0%) but lost once the playbook ran
+# on top (run 161: 30.3% against 31.5% for run 148), which is what the trader runs, so the
+# ladder is off unless HEDGE_LADDER=1 (user decision, 2026-11-30). Env overrides:
 # TRADER_HEDGE=0 turns it off; HEDGE_SYM (QQQ for a broader book), HEDGE_FRAC/OTM/VIX_MAX/MIN_INVESTED/
-# BAND/DTE_LO/DTE_HI/CLOSE_DTE tune it; HEDGE_T1/T2/T3 move the ladder and HEDGE_LADDER=0 sells
-# the whole lot at HEDGE_TP as before.
+# BAND/DTE_LO/DTE_HI/CLOSE_DTE/TP tune it; HEDGE_LADDER=1 sells in three pieces at HEDGE_T1/T2/T3.
 def _envf(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, "") or default)
@@ -76,9 +79,9 @@ H = {
     "sym": (os.environ.get("HEDGE_SYM") or "SMH").strip().upper(), "frac": _envf("HEDGE_FRAC", 0.5), "otm": _envf("HEDGE_OTM", 0.10), "tp": _envf("HEDGE_TP", 2.5),
     "vixMax": _envf("HEDGE_VIX_MAX", 20.0), "minInvested": _envf("HEDGE_MIN_INVESTED", 0.25), "band": _envf("HEDGE_BAND", 0.05),
     "dteLo": int(_envf("HEDGE_DTE_LO", 180)), "dteHi": int(_envf("HEDGE_DTE_HI", 365)), "closeDte": int(_envf("HEDGE_CLOSE_DTE", 60)),
-    # The exit ladder (backtest run 160): 30% of the lot at t1 x its cost, 30% at t2, the rest at t3.
-    # HEDGE_LADDER=0 goes back to selling the whole lot at HEDGE_TP.
-    "ladder": (os.environ.get("HEDGE_LADDER", "1") or "").strip().lower() not in ("0", "false", "no", "off", ""),
+    # Off by default: the whole lot goes at HEDGE_TP. HEDGE_LADDER=1 turns the exit ladder on
+    # (backtest run 160): 30% of the lot at t1 x its cost, 30% at t2, the rest at t3.
+    "ladder": (os.environ.get("HEDGE_LADDER", "0") or "").strip().lower() not in ("0", "false", "no", "off", ""),
     "t1": _envf("HEDGE_T1", 2.0), "t2": _envf("HEDGE_T2", 2.5), "t3": _envf("HEDGE_T3", 3.0),
 }
 
@@ -704,7 +707,11 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
         if shares < 100 or sym in called or sym in CASH_EQUIVALENTS:
             continue
         basis = sum(e["qty"] * e["avgCost"] for e in lots) / shares
-        ladder = [c for c in (lots[0].get("coveredCalls") or []) if R["callMinDte"] <= c["dte"] <= R["callMaxDte"] and c["strike"] >= basis]
+        # Every strike the bridge priced (callChain) when it sent them, as the backtest searched the
+        # whole chain; its four 0.30-delta rows otherwise. Those four sit below cost once the
+        # shares are under water, which left such shares with no call at all.
+        quotes = next((e.get("callChain") for e in lots if e.get("callChain")), None) or lots[0].get("coveredCalls") or []
+        ladder = [c for c in quotes if c.get("mark") and R["callMinDte"] <= c["dte"] <= R["callMaxDte"] and c["strike"] >= basis]
         ok = [c for c in ladder if (c["mark"] / basis) / (c["dte"] / 7) >= R["callWeeklyMin"]]
         if not ok:
             continue
@@ -718,6 +725,7 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
             "detail": f"Furthest strike at or above your ${basis:.2f} basis paying {(pick['mark'] / basis) / (pick['dte'] / 7) * 100:.2f}% of basis a week ({pick['mark']:.2f} × 100 × {n}).",
             "amount": round(pick["mark"] * MULT * n, 2),
             "rule": "covered call",
+            **({"expiration": pick["exp"]} if pick.get("exp") else {}),   # the full list carries the real date
         })
 
     # 4. LEAPS on assigned shares: the study buys one ~0.75-delta call ~450 days out

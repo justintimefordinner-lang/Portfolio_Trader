@@ -124,6 +124,19 @@ def main() -> int:
     cc = next((s for s in sug if s["kind"] == "cc"), None)
     # 215/21d pays 2.5/180/3 = 0.46%/wk, under the floor; 210/14d pays 0.67%/wk. 30d is outside 7–21.
     check("AAPL covered call: furthest strike paying 0.5%/wk, 7-21d", cc is not None and cc["strike"] == 210 and cc["qty"] == 2, json.dumps(cc)[:120] if cc else "none")
+    # With the bridge's full list of strikes the pick is the furthest one that pays, not the furthest of four:
+    # 225/14d pays 1.9/180/2 = 0.53%/wk and wins; 230/14d pays 0.33%; 240/21d has no quote.
+    snap_cc = json.loads(json.dumps(snap))
+    snap_cc["data"]["ACC1"]["equities"][0]["callChain"] = [
+        {"dte": 14, "exp": soon, "strike": 210, "bid": 2.3, "mark": 2.4}, {"dte": 14, "exp": soon, "strike": 225, "bid": 1.8, "mark": 1.9},
+        {"dte": 14, "exp": soon, "strike": 230, "bid": 1.1, "mark": 1.2}, {"dte": 21, "exp": soon, "strike": 240, "bid": 0.0, "mark": 0.0},
+        {"dte": 5, "exp": soon, "strike": 235, "bid": 3.0, "mark": 3.0}]
+    cc2 = next((s for s in suggest.build({**suggest.load_context(data), "snapshot": {**suggest.load_context(data)["snapshot"], "data": snap_cc["data"]}}, "ACC1", today=date.today()) if s["kind"] == "cc"), None)
+    check("with every strike on file the call is the furthest one paying 0.5%/wk: 225, not the 0.30-delta 210", cc2 is not None and cc2["strike"] == 225 and cc2["price"] == 1.9, json.dumps(cc2)[:160] if cc2 else "none")
+    under = json.loads(json.dumps(snap_cc))
+    under["data"]["ACC1"]["equities"][0].update({"avgCost": 228, "price": 200})
+    cc3 = next((s for s in suggest.build({**suggest.load_context(data), "snapshot": {**suggest.load_context(data)["snapshot"], "data": under["data"]}}, "ACC1", today=date.today()) if s["kind"] == "cc"), None)
+    check("shares under water: no strike at or above cost pays 0.5%/wk, so no call is sold below cost", cc3 is None, json.dumps(cc3)[:160] if cc3 else "none")
     leaps = [s for s in sug if s["key"].startswith("note|leaps|")]
     check("AAPL 200 shares, no long call: a note to buy 2 ~0.75Δ ~450-day LEAPS", [s["symbol"] for s in leaps] == ["AAPL"] and leaps[0]["title"].startswith("Buy 2 × AAPL ~0.75Δ LEAPS"), str([s["title"] for s in leaps]))
     check("no other notes when inside the rules", not [s for s in sug if s["kind"] == "note" and not s["key"].startswith("note|leaps|")])
@@ -301,8 +314,11 @@ def main() -> int:
                                     "openedAt": (date.today() - timedelta(days=120)).isoformat()}
     h4 = [s for s in suggest.build(hctx(2_000_000, opts=[lot(22.0, hx)]), "HED", today=date.today(), entries=True) if s["kind"].startswith("hedge")]
     check("4 contracts already on: top up to the half with 4 more, no exit yet", [(s["kind"], s["qty"]) for s in h4] == [("hedge", 4)], str(h4))
+    h5w = [s for s in suggest.build(hctx(2_000_000, opts=[lot(42.0, hx, qty=10)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
+    check("by default the hedge is one lot: at 2.1x nothing is sold yet", not suggest.H["ladder"] and not h5w, str(h5w))
+    suggest.H["ladder"] = True   # HEDGE_LADDER=1: the three-piece exit
     h5 = [s for s in suggest.build(hctx(2_000_000, opts=[lot(52.0, hx)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
-    check("the hedge at 2.6x its cost: the ladder's first two pieces go (2 of 4), checked every pass", len(h5) == 1 and h5[0]["qty"] == 2 and h5[0]["price"] == 52.0 and "2.6×" in h5[0]["detail"] and h5[0]["key"].endswith("|t2"), str(h5))
+    check("HEDGE_LADDER=1, the hedge at 2.6x its cost: the ladder's first two pieces go (2 of 4), checked every pass", len(h5) == 1 and h5[0]["qty"] == 2 and h5[0]["price"] == 52.0 and "2.6×" in h5[0]["detail"] and h5[0]["key"].endswith("|t2"), str(h5))
     h5a = [s for s in suggest.build(hctx(2_000_000, opts=[lot(42.0, hx, qty=10)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
     check("ten contracts at 2.1x: 30% goes (3), the rest waits for 2.5x and 3x", len(h5a) == 1 and h5a[0]["qty"] == 3 and h5a[0]["key"].endswith("|t1"), str(h5a))
     h5b = {**hctx(2_000_000, opts=[lot(42.0, hx, qty=7)]), "pb": {"HED": {"base": {"q0": 10}}}}
@@ -311,7 +327,7 @@ def main() -> int:
     check("at 3x the whole lot goes", len(h5c) == 1 and h5c[0]["qty"] == 4 and h5c[0]["key"].endswith("|t3"), str(h5c))
     suggest.H["ladder"] = False
     h5d = [s for s in suggest.build(hctx(2_000_000, opts=[lot(52.0, hx)]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
-    check("HEDGE_LADDER=0: the whole lot at 2.5x, as before", len(h5d) == 1 and h5d[0]["qty"] == 4, str(h5d))
+    check("the default again: the whole lot at 2.5x", len(h5d) == 1 and h5d[0]["qty"] == 4, str(h5d))
     suggest.H.update(H0)
     h6 = [s for s in suggest.build(hctx(2_000_000, opts=[lot(10.0, (date.today() + timedelta(days=45)).isoformat())]), "HED", today=date.today(), entries=False) if s["kind"] == "hedge-close"]
     check("45 days from expiry: sell it", len(h6) == 1 and "45 days" in h6[0]["detail"], str(h6))
