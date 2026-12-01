@@ -150,9 +150,83 @@ def load_closed(data_dir: str) -> dict:
     return out
 
 
+GROUPS_FILE = "trader-groups.json"  # the Trader page writes it: {"groups": [{"id", "label", "accounts": [ids]}]}
+
+
+def combine_accounts(parts: list[dict], manual: list[bool]) -> dict:
+    """Several accounts' data as one book, the way the dashboard's Combined View merges them
+    (lib/combine.ts): dollar figures summed, positions side by side, the value history summed
+    per date with an account's last value carried over a date it has no point for. `parts`
+    is kept so capacity can be worked out per account (a manual account counts cash its own way)."""
+    summary: dict = {}
+    for p in parts:
+        for k, v in (p.get("summary") or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                summary[k] = summary.get(k, 0) + v
+    options: list[dict] = []
+    seen: dict = {}
+    for p in parts:
+        for o in p.get("options") or []:
+            n = seen[o.get("id")] = seen.get(o.get("id"), 0) + 1
+            options.append(o if n == 1 else {**o, "id": f"{o.get('id')}#{n}"})  # one contract held in two accounts
+    maps = [{pt.get("label"): pt.get("value") for pt in (p.get("valueHistory") or []) if isinstance(pt, dict) and pt.get("label")} for p in parts]
+    carry = [0.0] * len(maps)
+    history = []
+    for label in sorted({lb for m in maps for lb in m}):
+        for i, m in enumerate(maps):
+            if isinstance(m.get(label), (int, float)):
+                carry[i] = float(m[label])
+        history.append({"label": label, "value": round(sum(carry), 2)})
+    return {"summary": summary, "equities": [e for p in parts for e in p.get("equities") or []], "options": options,
+            "valueHistory": history, "parts": [{"manual": m, "data": p} for p, m in zip(parts, manual)]}
+
+
+def apply_groups(ctx: dict) -> dict:
+    """Accounts combined on the Trader page run as one book. Each group becomes one account in
+    the snapshot, in its first member's place, with its members' positions, closed hedges and
+    per-account settings put together; the members stop running on their own. A group with
+    fewer than two of its accounts on file is left alone, so what is left runs as before."""
+    snap, doc = ctx.get("snapshot"), ctx.get("groups")
+    if not snap or not isinstance(doc, dict):
+        return ctx
+    data = snap["data"]
+    listed = [a for a in snap.get("accounts") or [] if isinstance(a, dict) and a.get("id")] or [{"id": k} for k in data]
+    used: set[str] = set()
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    for g in doc.get("groups") or []:
+        if not isinstance(g, dict):
+            continue
+        label = str(g.get("label") or "").strip()
+        ids = [i for i in dict.fromkeys(x for x in (g.get("accounts") or []) if isinstance(x, str)) if i in data and i not in used and "parts" not in data[i]]
+        gid = str(g.get("id") or "group-" + ("".join(ch if ch.isalnum() else "-" for ch in label.lower()).strip("-") or "accounts"))
+        if not label or len(ids) < 2 or gid in data:
+            continue
+        used.update(ids)
+        data[gid] = combine_accounts([data[i] for i in ids], [i.startswith("manual-") for i in ids])
+        at = next(n for n, a in enumerate(listed) if a["id"] in ids) if any(a["id"] in ids for a in listed) else len(listed)
+        listed = [a for a in listed if a["id"] not in ids]
+        listed.insert(at, {"id": gid, "nickname": label, "mask": f"{len(ids)} accounts", "type": "combined", "members": ids})
+        s = ctx.get("settings")
+        if isinstance(s, dict) and isinstance(s.get("extraMargin"), dict):
+            ctx["settings"] = {**s, "extraMargin": {**s["extraMargin"], gid: sum(v for v in (s["extraMargin"].get(i) for i in ids) if num(v) and v > 0)}}
+        closed = ctx.get("closed") or {}
+        closed[gid] = {k: [r for i in ids for r in (closed.get(i) or {}).get(k, [])] for k in ("longs", "spreads")}
+        ctx["closed"] = closed
+        hs = ctx.get("hedgeSettings")
+        if isinstance(hs, dict):
+            skip = hs.get("notHedges") if isinstance(hs.get("notHedges"), dict) else {}
+            high = hs.get("highWater") if isinstance(hs.get("highWater"), dict) else {}
+            marks = [high.get(i) for i in ids]
+            ctx["hedgeSettings"] = {**hs, "notHedges": {**skip, gid: [x for i in ids for x in (skip.get(i) or [])]},
+                                    "highWater": {**high, **({gid: sum(marks)} if all(num(m) and m > 0 for m in marks) else {})}}
+    snap["accounts"] = listed
+    return ctx
+
+
 def load_context(data_dir: str) -> dict:
     """Everything the rules need, read fresh. Missing files are None."""
-    return {
+    return apply_groups({
+        "groups": _read(os.path.join(data_dir, GROUPS_FILE)),
         "snapshot": load_snapshots(data_dir),
         "scan": _read(os.path.join(data_dir, "quant-scan.json")),
         "report": _read(os.path.join(data_dir, "am_report.json")),
@@ -164,7 +238,7 @@ def load_context(data_dir: str) -> dict:
         "deskSensa": _read(os.path.join(data_dir, "hedge-desk-sensa.json")),
         "hedgeSettings": _read(os.path.join(data_dir, "hedge-settings.json")),
         "closed": load_closed(data_dir),
-    }
+    })
 
 
 # The VIX page's cash reserve per band (lib/vix.ts GUIDE): the midpoint is held back
@@ -280,6 +354,18 @@ def capacity(acct: dict, vix: float | None, manual: bool = False, extra: float =
         "freeCash": free + margin * s["totalValue"] + extra,
         "putObligations": csp_collateral(opts) + spread_cash_requirement(opts),
     }
+
+
+def account_capacity(acct: dict, acct_id: str, vix: float | None, extra: float = 0.0) -> dict:
+    """capacity() for one account, or for combined accounts the sum of each member's own
+    (so a manual member's cash and a broker member's are each counted their own way)."""
+    parts = acct.get("parts")
+    if not parts:
+        return capacity(acct, vix, manual=acct_id.startswith("manual-"), extra=extra)
+    caps = [capacity(p["data"], vix, manual=p["manual"]) for p in parts]
+    extra = max(0.0, extra)
+    total = {k: sum(c[k] for c in caps) for k in ("totalValue", "buyingPower", "freeCash", "putObligations")}
+    return {**total, "margin": caps[0]["margin"], "extraMargin": extra, "buyingPower": total["buyingPower"] + extra, "freeCash": total["freeCash"] + extra}
 
 
 def committed(sym: str, acct: dict) -> float:
@@ -557,7 +643,7 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     vix = ((ctx.get("vix") or {}).get("inputs") or {}).get("vix")
     sz = sizing(ctx, acct_id)
     if cap is None:
-        cap = capacity(acct, vix if sz["vixMargin"] else None, manual=acct_id.startswith("manual-"), extra=sz["extraMargin"])
+        cap = account_capacity(acct, acct_id, vix if sz["vixMargin"] else None, extra=sz["extraMargin"])
         if sz["vixCash"]:
             cap["freeCash"] = max(0.0, cap["freeCash"] - vix_reserve(vix) * cap["totalValue"])
     cap = {"maxPerTicker": sz["maxPerTicker"], "tickerBand": sz["tickerBand"], **cap}

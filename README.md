@@ -36,7 +36,10 @@ The last two are the best run of the November 2026 study (run 148): the long-dat
 either. That run sold the SMH hedge whole at 2.5×; the three-piece exit was tested on the SMH hedge alone, not together with the playbook.
 
 Every account the dashboard shows gets its own run — each Schwab login, imported or hand-entered accounts — and each notification
-names the account it is for.
+names the account it is for. The list is re-read on every pass and between passes, so an account that is added or removed shows on the
+Trader page without a restart. **Combine accounts** on the Trader page runs two or more accounts as one book under a name you give
+them (free cash, per-name caps, hedges and the exposure ceiling are worked out on the accounts together), and they stop showing on
+their own; the choice is kept in `data/trader-groups.json`.
 
 The dashboard's Trader page has a **Run now** button for a full pass any time, any day, against the scan on disk.
 

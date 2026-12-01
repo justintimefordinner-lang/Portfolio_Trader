@@ -29,7 +29,10 @@ Timing (the backtest traded once a day at 11:00 ET; the user wants it hourly):
 
 Accounts: every account in the merged snapshot (base data/, data/acct2/,
 data/manual/ …) except the Auto Trader paper account, which paper.py runs on
-the same slots. TRADER_ACCOUNTS=id1,id2 limits it.
+the same slots. TRADER_ACCOUNTS=id1,id2 limits it. Accounts combined on the
+Trader page (data/trader-groups.json) run as one book under the group's name.
+The list is re-read on every pass, and between passes too (sync_accounts), so
+an account that is added, removed or combined shows without a restart.
 
 Dedupe: a suggestion is pushed once, and again only if it is still standing a
 day later or its price has moved more than 15%. What was sent lives in
@@ -335,7 +338,8 @@ def run_once(force: bool = False, now: float | None = None, entries: bool | None
     for key, prior in existing.items():
         if key in merged:
             continue
-        if prior.get("status") == "new" and prior.get("kind") in evaluated:
+        gone = bool(prior.get("accountId")) and prior["accountId"] not in ids  # removed, or now part of combined accounts
+        if prior.get("status") == "new" and (prior.get("kind") in evaluated or gone):
             prior = {**prior, "status": "expired", "expiredAt": prior.get("expiredAt") or stamp}
         merged[key] = prior
 
@@ -376,6 +380,41 @@ def note_pass(kind: str, result: dict) -> None:
         _write(out_path, doc)
 
 
+def sync_accounts() -> bool:
+    """Between passes (nights, weekends) the Trader page's account list still follows the
+    dashboard: an account added, removed or combined shows within one interval, and what was
+    open for an account that is no longer run is marked expired. No rules run, nothing is pushed."""
+    out_path = os.path.join(DATA_DIR, OUT_FILE)
+    doc = _read(out_path, None)
+    if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
+        return False
+    accts = accounts_in(suggest.load_context(DATA_DIR))
+    if not accts:  # no snapshot readable right now: leave the page as it is
+        return False
+    labels, ids = [suggest.account_label(a) for a in accts], {a["id"] for a in accts}
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    changed = doc["meta"].get("accounts") != labels
+    rows = [r for r in doc.get("suggestions") or [] if isinstance(r, dict)]
+    for r in rows:
+        if r.get("status") == "new" and r.get("accountId") and r["accountId"] not in ids:
+            r["status"], r["expiredAt"] = "expired", stamp
+            changed = True
+    if not changed:
+        return False
+    doc["meta"]["accounts"] = labels
+    doc["meta"]["active"] = sum(1 for r in rows if r.get("status") == "new")
+    _write(out_path, doc)
+    _log("accounts changed: now " + ", ".join(labels))
+    return True
+
+
+def _groups_stamp() -> float:
+    try:
+        return os.path.getmtime(os.path.join(DATA_DIR, suggest.GROUPS_FILE))
+    except OSError:
+        return 0.0
+
+
 def run_requested() -> bool:
     """The app's "Run now": a full pass, whatever the clock says. Removes the marker first so a failing pass can't loop."""
     path = os.path.join(DATA_DIR, RUN_FILE)
@@ -404,6 +443,7 @@ def main() -> None:
          + ("" if os.path.isdir(INBOX_DIR) else "; bridge inbox not mounted, relying on its scheduled scan"))
     next_pass = 0.0  # a pass at start-up (the clock still decides what it does), then on the clock
     waiting = False
+    groups_seen = _groups_stamp()
     while True:
         try:
             early = waiting and scan_landed()
@@ -415,6 +455,11 @@ def main() -> None:
                 _log(f"pass: {r}")
                 note_pass("auto", r)
                 waiting = r.get("waiting") == "scan"
+                if r.get("skipped"):
+                    sync_accounts()  # the market is closed, but accounts still come and go
+            if _groups_stamp() != groups_seen:  # accounts were combined or split on the Trader page
+                groups_seen = _groups_stamp()
+                sync_accounts()
             run_requested()
         except Exception as exc:  # noqa: BLE001 — never let one bad pass stop the loop
             _log(f"ERROR - {exc}")

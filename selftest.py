@@ -565,6 +565,65 @@ def main() -> int:
     check("no scan is stale", not trader.scan_fresh(None, start))
     check("manual account capacity: cash is free cash, total is buying power", suggest.capacity({"summary": {"totalValue": 120_000, "equityValue": 20_000, "cash": 60_000}, "equities": [], "options": []}, 16.3, manual=True)["freeCash"] == 60_000)
 
+    print("combined accounts")
+    gdata = os.path.join(work, "gdata")
+    os.makedirs(gdata)
+    gfar = (date.today() + timedelta(days=35)).isoformat()
+    gput = lambda strike, entry, mark: {"id": "p", "kind": "csp", "symbol": "HOOD", "optionType": "put", "side": "short", "qty": 1, "strike": strike, "expiration": gfar,
+                                        "entryPerShare": entry, "mark": mark, "delta": -0.1, "theta": 0, "iv": 0.5, "breakeven": strike - entry}
+    gsnap = {"accounts": [{"id": "M1", "mask": "1111", "type": "MARGIN"}, {"id": "ME", "nickname": "Mine", "mask": "9999", "type": "MARGIN"}, {"id": "M2", "mask": "2222", "type": "MARGIN"}],
+             "data": {"M1": {"summary": {"totalValue": 100_000, "equityValue": 0, "cryptoValue": 0, "cash": 100_000}, "equities": [], "options": [gput(90, 2.0, 0.8)],
+                             "valueHistory": [{"label": "2026-11-01", "value": 90_000}, {"label": "2026-11-02", "value": 100_000}]},
+                      "ME": {"summary": {"totalValue": 300_000, "equityValue": 0, "cryptoValue": 0, "cash": 300_000}, "equities": [], "options": [], "valueHistory": []},
+                      "M2": {"summary": {"totalValue": 50_000, "equityValue": 20_000, "cryptoValue": 0, "cash": 30_000}, "equities": [{"symbol": "AAPL", "qty": 100.0, "avgCost": 180, "price": 200}],
+                             "options": [gput(80, 1.5, 0.4)], "valueHistory": [{"label": "2026-11-02", "value": 50_000}]}}}
+    json.dump(gsnap, open(os.path.join(gdata, "snapshot.json"), "w"))
+    json.dump({"inputs": {"vix": 16.3}}, open(os.path.join(gdata, "vix.json"), "w"))
+    gfile = os.path.join(gdata, "trader-groups.json")
+    ids_of = lambda c: [a["id"] for a in trader.accounts_in(c)]
+    check("no groups file: every account runs on its own", ids_of(suggest.load_context(gdata)) == ["M1", "ME", "M2"], str(ids_of(suggest.load_context(gdata))))
+    json.dump({"groups": [{"id": "group-x", "label": "Solo", "accounts": ["M1", "GONE"]}]}, open(gfile, "w"))
+    check("a group with one of its accounts left on file is ignored", ids_of(suggest.load_context(gdata)) == ["M1", "ME", "M2"], str(ids_of(suggest.load_context(gdata))))
+    json.dump({"groups": [{"id": "group-mom", "label": "Mom", "accounts": ["M1", "M2"]}]}, open(gfile, "w"))
+    gctx = suggest.load_context(gdata)
+    gd = gctx["snapshot"]["data"]
+    gacct = gd.get("group-mom") or {}
+    check("combined: one account under the group's name, where its first member was; the members no longer run alone",
+          ids_of(gctx) == ["group-mom", "ME"] and suggest.account_label(trader.accounts_in(gctx)[0]) == "Mom", str(ids_of(gctx)))
+    check("combined: dollars summed, positions side by side, a contract held in both keeps two rows",
+          (gacct.get("summary") or {}).get("totalValue") == 150_000 and [o["id"] for o in gacct.get("options") or []] == ["p", "p#2"] and len(gacct.get("equities") or []) == 1, str(gacct.get("summary")))
+    check("combined: value history summed per date, carrying an account over a date it has no point for",
+          gacct.get("valueHistory") == [{"label": "2026-11-01", "value": 90_000.0}, {"label": "2026-11-02", "value": 150_000.0}], str(gacct.get("valueHistory")))
+    gc1, gc2, gcap = suggest.capacity(gd["M1"], 16.3), suggest.capacity(gd["M2"], 16.3), suggest.account_capacity(gacct, "group-mom", 16.3)
+    check("combined: free cash and buying power are the members' added up", abs(gcap["freeCash"] - gc1["freeCash"] - gc2["freeCash"]) < 1 and gcap["buyingPower"] == gc1["buyingPower"] + gc2["buyingPower"], f"{gcap} vs {gc1} + {gc2}")
+    gsug = suggest.build(gctx, "group-mom", today=date.today(), entries=False)
+    check("combined: each member's winning put gets its close", sorted(s["strike"] for s in gsug if s["kind"] == "close") == [80, 90], str([(s["kind"], s.get("strike")) for s in gsug]))
+    # The page's account list follows the dashboard between passes; rows of an account no longer run are expired.
+    grow = lambda key, kind, aid, status: {"key": key, "kind": kind, "symbol": "HOOD", "accountId": aid, "account": aid, "status": status, "title": "t", "detail": "d", "rule": "r",
+                                           "firstSeen": "2026-01-01T00:00:00+00:00", "lastSeen": "2026-01-01T00:00:00+00:00"}
+    gout = os.path.join(gdata, "trade-suggestions.json")
+    json.dump({"meta": {"asOf": "x", "accounts": ["MARGIN 1111", "Mine", "MARGIN 2222"], "active": 2},
+               "suggestions": [grow("M1|csp|KLAC|185|x", "csp", "M1", "new"), grow("M2|close|HOOD|80|x", "close", "M2", "good"), grow("ME|note|cash", "note", "ME", "new")]}, open(gout, "w"))
+    keep_dir, trader.DATA_DIR = trader.DATA_DIR, gdata
+    try:
+        changed = trader.sync_accounts()
+        gdoc = json.load(open(gout))
+        gst = {r["key"].split("|")[0]: r["status"] for r in gdoc["suggestions"]}
+        check("between passes: the account list is refreshed and the removed account's open row expires; verdicts and other accounts stand",
+              changed and gdoc["meta"]["accounts"] == ["Mom", "Mine"] and gst == {"M1": "expired", "M2": "good", "ME": "new"} and gdoc["meta"]["active"] == 1 and gdoc["meta"]["asOf"] == "x", f"{changed} {gdoc['meta']} {gst}")
+        check("between passes: nothing to do the second time", trader.sync_accounts() is False)
+        gdoc["suggestions"][0]["status"] = "new"  # an open new put of an account that is now inside the group
+        json.dump(gdoc, open(gout, "w"))
+        gr = trader.run_once(force=True, now=time.time() + 900, entries=False, when=datetime(2026, 10, 1, 18, 0, tzinfo=timezone.utc))
+        grows = json.load(open(gout))["suggestions"]
+        gcl = [r for r in grows if r["key"].startswith("group-mom|close|HOOD|")]
+        check("a pass runs the combined accounts as one: its closes carry the group's name and id",
+              gr["accounts"] == 2 and len(gcl) == 2 and all(r["account"] == "Mom" and r["accountId"] == "group-mom" and r["status"] == "new" for r in gcl), f"{gr} {[r['key'] for r in grows]}")
+        check("a closes-only pass still expires a new put left over from an account that is no longer run",
+              next(r["status"] for r in grows if r["key"].startswith("M1|csp|")) == "expired" and next(r["status"] for r in grows if r["key"] == "ME|note|cash") == "new", str([(r["key"], r["status"]) for r in grows]))
+    finally:
+        trader.DATA_DIR = keep_dir
+
 
     print()
     if FAILED:
