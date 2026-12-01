@@ -18,6 +18,13 @@ What it suggests:
   playbook on top (30.3% against 31.5%), so it is off; `HEDGE_LADDER=1` turns it on. `TRADER_HEDGE=0` turns the hedge off; `HEDGE_*` tunes it.
 - covered calls are picked from every strike the bridge prices 7–21 days out (`callChain` on each 100-share holding): the furthest one at or
   above cost still paying 0.5% of cost a week, as the backtest picked it. Without that list (an older bridge) the four 0.30-delta rows are used.
+- LEAPS on assigned shares: the bridge lists the long-dated calls for each 100-share holding (`leapsChain`). The paper account buys one
+  call per 100 shares on a name with no long call: the strike nearest 0.75 delta in the expiration nearest 450 days out (420–480 only), at
+  the ask, before the new puts are sized, with free cash, which includes the VIX margin allowance (so its cash can go below zero by that
+  much). It is sold when the shares are gone or it gets within 90 days. No expiration in the window, or no cash: nothing is bought and it
+  is tried again each entry pass. For every other account this stays a note, since a long call there may be a position of your own.
+  `docker compose exec trader python /opt/trader/paper.py leaps-book SYMBOL:STRIKE:EXPIRATION:QTY:PRICE:DATE ...` books purchases dated
+  in the past (the trader has no option prices for past days); `paper.py undo` reverses them.
 - a covered call that has given up 80% of its credit is bought back and replaced, but only when that same pick finds another call to sell
   (backtest 165: 34.1% a year against 31.9% for never closing, same drawdown; buying back at 90% made no difference). With nothing to
   replace it, the call stays on to expiry. Checked with the entries, not on the 15-minute close checks.

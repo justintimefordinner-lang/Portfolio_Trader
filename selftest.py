@@ -151,6 +151,37 @@ def main() -> int:
     check("a call 75% spent stays on, and no second call is sold over it", with_call(0.5) == [], str(with_call(0.5)))
     check("a spent call with nothing to replace it stays on", with_call(0.3, quotes=False) == [])
     check("a spread's sold call is never bought back on its own", with_call(0.3, kind="call-spread") == [])
+
+    print("LEAPS on shares")
+    lx = lambda d: (date.today() + timedelta(days=d)).isoformat()
+    lrow = lambda d, strike, ask, delta: {"exp": lx(d), "dte": d, "strike": strike, "bid": ask - 1.0, "ask": ask, "mark": ask - 0.5, "delta": delta, "iv": 0.4}
+    lchain = [lrow(445, 150, 56.0, 0.82), lrow(445, 160, 49.0, 0.76), lrow(445, 170, 43.0, 0.70), lrow(400, 165, 41.0, 0.75)]
+    lcall = lambda d: {"id": "L1", "kind": "leap-call", "symbol": "AAPL", "optionType": "call", "side": "long", "qty": 3, "strike": 160, "expiration": lx(d),
+                       "entryPerShare": 49.0, "mark": 50.0, "delta": 0.76, "theta": 0, "iv": 0.4, "breakeven": 0}
+
+    def lbuild(free: float, rows: list | None = lchain, paper_acct: bool = True, shares: int = 300, opts: list | None = None, entries: bool = True) -> list[dict]:
+        acct_l = {"summary": {"totalValue": 500_000, "equityValue": shares * 200, "cryptoValue": 0, "cash": 100_000}, "valueHistory": [], "options": opts or [],
+                  "equities": [{"symbol": "AAPL", "qty": shares, "avgCost": 180, "price": 200, **({"leapsChain": rows} if rows else {})}] if shares else []}
+        lctx = {**suggest.load_context(data), "snapshot": {"data": {"LP": acct_l}}, **({"paper": True} if paper_acct else {})}
+        lcap = {"totalValue": 500_000, "margin": 0.0, "extraMargin": 0.0, "buyingPower": 500_000, "freeCash": free, "putObligations": 0.0}
+        return [s for s in suggest.build(lctx, "LP", today=date.today(), entries=entries, cap=lcap) if s["kind"] in ("leaps", "leaps-close") or s["key"].startswith("note|leaps|")]
+    l1 = lbuild(200_000)
+    check("paper: 300 shares, no long call -> 3 of the 0.76-delta call in the 445-day expiration, at the ask",
+          len(l1) == 1 and l1[0]["kind"] == "leaps" and l1[0]["strike"] == 160 and l1[0]["expiration"] == lx(445) and l1[0]["qty"] == 3 and l1[0]["price"] == 49.0 and l1[0]["amount"] == 14_700.0, str(l1))
+    l2 = lbuild(10_000)
+    check("paper: cash for two of the three buys two and says so", len(l2) == 1 and l2[0]["kind"] == "leaps" and l2[0]["qty"] == 2 and "Cash covers 2 of 3." in l2[0]["detail"], str(l2))
+    l3 = lbuild(3_000)
+    check("paper: cash for none leaves a note that it waits", len(l3) == 1 and l3[0]["kind"] == "note" and "so it waits" in l3[0]["detail"], str(l3))
+    l4 = lbuild(200_000, paper_acct=False)
+    check("any other account: a note that names the contract, never a trade", len(l4) == 1 and l4[0]["kind"] == "note" and l4[0]["key"] == "note|leaps|AAPL" and "the $160 call" in l4[0]["detail"], str(l4))
+    l5 = lbuild(200_000, rows=[lrow(400, 165, 41.0, 0.75)])
+    check("no expiration 420-480 days out: nothing bought, and the note says why", len(l5) == 1 and l5[0]["kind"] == "note" and "No expiration is 420–480 days out today" in l5[0]["detail"], str(l5))
+    check("a name that has its call gets neither a buy nor a note, and a far-dated call is kept", lbuild(200_000, opts=[lcall(430)]) == [])
+    l6 = lbuild(200_000, shares=0, opts=[lcall(430)], entries=False)
+    check("paper: shares gone -> the call is sold, on any pass", len(l6) == 1 and l6[0]["kind"] == "leaps-close" and l6[0]["reason"] == "shares gone" and l6[0]["price"] == 50.0 and l6[0]["qty"] == 3, str(l6))
+    l7 = lbuild(200_000, opts=[lcall(80)], entries=False)
+    check("paper: within 90 days -> the call is sold", len(l7) == 1 and l7[0]["kind"] == "leaps-close" and l7[0]["reason"] == "near expiration", str(l7))
+    check("any other account is never told to sell a long call", lbuild(200_000, paper_acct=False, shares=0, opts=[lcall(80)], entries=False) == [])
     under = json.loads(json.dumps(snap_cc))
     under["data"]["ACC1"]["equities"][0].update({"avgCost": 228, "price": 200})
     cc3 = next((s for s in suggest.build({**suggest.load_context(data), "snapshot": {**suggest.load_context(data)["snapshot"], "data": under["data"]}}, "ACC1", today=date.today()) if s["kind"] == "cc"), None)
@@ -520,6 +551,45 @@ def main() -> int:
           and len(calls_on) == 1 and calls_on[0]["strike"] == 210 and len(crec) == 1 and abs(crec[0]["realizedPnl"] - 340) < 0.01 and crec[0]["outcome"] == "closed_profit"
           and abs(crec[0]["costToClose"] - 60) < 0.01, f"{t_bb} {cacct['cash']} {crec}")
     check("paper: the same pair on a stale view books nothing more", not paper.apply(data, cacct, [s_bb, s_new], date.today(), "2026-10-01T15:15:00+00:00", set()) and len(cacct["positions"]) == 2)
+
+    print("paper account: LEAPS")
+    lexp = (date.today() + timedelta(days=445)).isoformat()
+    bdata = os.path.join(work, "bdata")   # a data folder of its own: these round trips must not show up in the checks below
+    os.makedirs(bdata)
+    lacct = {"cash": 5_000.0, "positions": [{"id": "ls1", "type": "stock", "symbol": "AAPL", "qty": 300, "avgCost": 180, "openedAt": "2026-09-01"}]}
+    s_lb = {"kind": "leaps", "key": f"leaps|AAPL|160|{lexp}", "symbol": "AAPL", "strike": 160, "expiration": lexp, "qty": 3, "price": 49.0, "rule": "LEAPS on shares"}
+    t_lb = paper.apply(bdata, lacct, [s_lb], date.today(), "2026-10-01T15:00:00+00:00", set())
+    lpos = [p for p in lacct["positions"] if p.get("type") == "option"]
+    check("paper: the LEAPS is a long call row paid for from cash, which may go below zero (the margin allowance)",
+          len(t_lb) == 1 and t_lb[0]["kind"] == "leaps" and t_lb[0]["amount"] == -14_700.0 and abs(lacct["cash"] - (5_000 - 14_700)) < 0.01
+          and len(lpos) == 1 and lpos[0]["side"] == "long" and lpos[0]["optionType"] == "call" and lpos[0]["premium"] == 49.0 and lpos[0]["qty"] == 3, f"{t_lb} {lacct}")
+    check("paper: a name with its call is not bought twice", not paper.apply(bdata, lacct, [s_lb], date.today(), "2026-10-01T15:15:00+00:00", set()) and len(lacct["positions"]) == 2)
+    s_lc = {"kind": "leaps-close", "key": f"leaps-close|AAPL|160|{lexp}", "symbol": "AAPL", "strike": 160, "expiration": lexp, "qty": 3, "price": 50.0, "rule": "LEAPS on shares", "reason": "shares gone"}
+    t_lc = paper.apply(bdata, lacct, [s_lc], date.today(), "2026-10-01T16:00:00+00:00", set())
+    lclosed = json.load(open(os.path.join(bdata, "manual", "leaps-closed.json")))["closed"]
+    check("paper: sold at 50.00: +$300 booked as a long call round trip, cash gets the proceeds",
+          len(t_lc) == 1 and t_lc[0]["kind"] == "leaps-close" and abs(t_lc[0]["amount"] - 300) < 0.01 and abs(lacct["cash"] - (5_000 - 14_700 + 15_000)) < 0.01
+          and len(lacct["positions"]) == 1 and len(lclosed) == 1 and lclosed[-1]["optionType"] == "call" and abs(lclosed[-1]["realizedPnl"] - 300) < 0.01, f"{t_lc} {lacct['cash']} {lclosed[-1:]}")
+
+    json.dump({"version": 1, "accounts": [{"id": paper.PAPER_ID, "label": "Auto Trader", "cash": 1_000.0, "positions": [
+        {"id": "bs1", "type": "stock", "symbol": "INTC", "qty": 400, "avgCost": 100, "openedAt": "2026-10-30"}]}]}, open(os.path.join(bdata, "manual_positions.json"), "w"))
+    blines = paper.book_leaps(bdata, ["INTC:55:2028-01-21:4:17.35:2026-11-02", "NOPE:10:2028-01-21:1:2.5:2026-11-02", "bad"])
+    bacct = next(a for a in json.load(open(os.path.join(bdata, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)
+    bcall = [p for p in bacct["positions"] if p.get("type") == "option"]
+    blog = json.load(open(os.path.join(bdata, "trader-paper.json")))
+    check("leaps-book: a back-dated LEAPS lands on the book with its day, its price and a log line",
+          len(bcall) == 1 and bcall[0]["symbol"] == "INTC" and bcall[0]["side"] == "long" and bcall[0]["optionType"] == "call" and bcall[0]["qty"] == 4 and bcall[0]["strike"] == 55.0
+          and bcall[0]["premium"] == 17.35 and bcall[0]["openedAt"] == "2026-11-02" and bcall[0]["expiration"] == "2028-01-21" and abs(bacct["cash"] - (1_000 - 6_940)) < 0.01
+          and len(blog["trades"]) == 1 and blog["trades"][0]["kind"] == "leaps" and blog["trades"][0]["backdated"] == "2026-11-02" and abs(blog["trades"][0]["amount"] + 6_940) < 0.01
+          and "back-dated to 2026-11-02" in blog["trades"][0]["text"], f"{bacct} {blog}")
+    check("leaps-book: a name with no shares and a malformed line are skipped, each with a reason",
+          any(l.startswith("skip  NOPE (0 shares") for l in blines) and any(l.startswith("skip  bad (expected") for l in blines) and any(l.startswith("booked ") for l in blines), str(blines))
+    bagain = paper.book_leaps(bdata, ["INTC:55:2028-01-21:4:17.35:2026-11-02"])
+    bacct2 = next(a for a in json.load(open(os.path.join(bdata, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)
+    check("leaps-book: the same line twice changes nothing", bagain == ["skip  INTC (already has a long call)"] and abs(bacct2["cash"] - (1_000 - 6_940)) < 0.01 and len(bacct2["positions"]) == 2, str(bagain))
+    bundo = paper.undo(bdata, (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(timespec="seconds"))
+    bacct3 = next(a for a in json.load(open(os.path.join(bdata, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)
+    check("leaps-book: undo takes it back off", any(l.startswith("undid ") for l in bundo) and abs(bacct3["cash"] - 1_000) < 0.01 and len(bacct3["positions"]) == 1, f"{bundo} {bacct3}")
 
     print("paper account: playbook trades")
     pacct = next(a for a in json.load(open(os.path.join(data, "manual_positions.json")))["accounts"] if a["id"] == paper.PAPER_ID)

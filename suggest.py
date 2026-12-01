@@ -18,7 +18,10 @@ The rules (the wheel study's combo 87 with 0.75-delta LEAPS):
   * close a short put once 50% of its credit is captured
   * on 100+ shares with no call: a 7–21 day call at or above cost, the furthest
     strike still paying 0.5% of basis a week (from the bridge's ladder)
-  * on 100+ shares with no long call: a note to buy a ~0.75Δ ~450-day LEAPS
+  * on 100+ shares with no long call: the ~0.75Δ call 420–480 days out, from the bridge's
+    long-dated calls (`leapsChain`). The paper account buys it (with free cash, which includes
+    the VIX margin allowance) and sells it when the shares are gone or it is within 90 days;
+    for every other account it is a note, priced when the bridge sent the list
   * notes: a name over its cap, collateral beyond cash and the VIX allowance
   * on 100+ shares the call comes from the bridge's full list of strikes (`callChain`) when it
     is there, as the backtest searched every strike; else from its four 0.30-delta rows
@@ -44,6 +47,11 @@ R = {
     # rule has another call to sell in its place (backtest 165: +2.3 points a year against never
     # closing, same drawdown; at 90% it made no difference, so 80%).
     "callBuyBack": 0.80,
+    # LEAPS on assigned shares (the study's file 23): one call per 100 shares, the strike nearest
+    # 0.75 delta in the expiration nearest 450 days out (420-480 only), bought at the ask with
+    # free cash, which includes the VIX margin allowance; sold when the shares are gone or it
+    # gets within 90 days.
+    "leapsDelta": 0.75, "leapsDte": 450, "leapsWindow": 30, "leapsMinHold": 90,
 }
 # Who gets capital first (the user's picks, 2026-10-03). Every pick already pays
 # the 4% target; the score says how good a trade it is:
@@ -519,6 +527,20 @@ def _replacement(o: dict, picks: list, acct: dict, cap: dict) -> dict | None:
     return None
 
 
+def leaps_pick(lots: list[dict], today: date) -> dict | None:
+    """The call the study buys on assigned shares, from the bridge's long-dated calls
+    (`leapsChain` on a 100-share holding): the expiration nearest 450 days out, 420-480 only,
+    and in it the strike nearest 0.75 delta. None when the bridge sent no list, or no
+    expiration is in the window today."""
+    rows = next((e.get("leapsChain") for e in lots if e.get("leapsChain")), None) or []
+    ok = [c for c in rows if c.get("ask") and c.get("delta") is not None and c.get("exp")
+          and abs(_dte(c["exp"], today) - R["leapsDte"]) <= R["leapsWindow"]]
+    if not ok:
+        return None
+    exp = min({c["exp"] for c in ok}, key=lambda e: (abs(_dte(e, today) - R["leapsDte"]), e))
+    return min((c for c in ok if c["exp"] == exp), key=lambda c: (abs(c["delta"] - R["leapsDelta"]), c["strike"]))
+
+
 def hedge_lots(acct: dict, today: date | None = None) -> list[dict]:
     """The account's long-dated hedge: puts on the hedge symbol held on their own and bought
     five months out or more. A spread's long leg is not it, and neither is one of the
@@ -711,10 +733,82 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     # below get what is left (never less than nothing because of a hedge not yet bought).
     cap = {**cap, "freeCash": min(cap["freeCash"], max(0.0, cap["freeCash"] - sum(s["amount"] for s in pb if s["kind"] == "hedge")))}
 
+    # 1d. LEAPS on assigned shares. Only the paper account trades them (`ctx["paper"]`): for any
+    #     other account a long call may be a position of the user's own, so nothing is said about
+    #     selling one, and the buy below stays a note. The exit runs every pass: sold when the
+    #     shares are gone (called away) or the call gets within 90 days.
+    by_sym: dict[str, list[dict]] = {}
+    for e in acct["equities"]:
+        by_sym.setdefault(e["symbol"], []).append(e)
+    if ctx.get("paper"):
+        for o in acct["options"]:
+            if o["side"] != "long" or o["optionType"] != "call" or o.get("mark") is None:
+                continue
+            left = _dte(o["expiration"], today)
+            gone = sum(e["qty"] for e in by_sym.get(o["symbol"], [])) <= 0
+            if not gone and left > R["leapsMinHold"]:
+                continue
+            px = round(float(o["mark"]), 2)
+            out.append({
+                "key": f"leaps-close|{o['symbol']}|{o['strike']}|{o['expiration']}",
+                "kind": "leaps-close", "symbol": o["symbol"], "strike": o["strike"], "expiration": o["expiration"], "qty": o["qty"], "price": px,
+                "title": f"Sell {o['qty']} × {o['symbol']} ${o['strike']:g} call ({o['expiration']})",
+                "detail": ("The shares it was bought on are gone." if gone else f"{left} days left: the study sells a LEAPS once it is within {R['leapsMinHold']} days.")
+                          + f" Sell near {px:.2f}.",
+                "amount": round(px * MULT * o["qty"], 2),
+                "rule": "LEAPS on shares",
+                "reason": "shares gone" if gone else "near expiration",
+            })
+
     if not entries:
         for s in out:
             s["accountId"] = acct_id
         return out
+
+    # 1e. The buy: one call per 100 shares on a name with no long call, the strike nearest 0.75
+    #     delta in the expiration nearest 450 days (420-480 only), at the ask. Bought before the
+    #     new puts are sized, as the backtest did, with free cash, which includes the VIX margin
+    #     allowance. Not enough for all of them buys what fits; the rest is tried again each day.
+    long_calls = {o["symbol"] for o in acct["options"] if o["side"] == "long" and o["optionType"] == "call"}
+    leaps_spent = 0.0
+    for sym, lots in by_sym.items():
+        shares = sum(e["qty"] for e in lots)
+        if shares < 100 or sym in long_calls or sym in CASH_EQUIVALENTS:
+            continue
+        n = int(shares // 100)
+        pick = leaps_pick(lots, today)
+        why = ""
+        if pick:
+            each = pick["ask"] * MULT
+            left = _dte(pick["exp"], today)
+            quote = f"the ${pick['strike']:g} call ({pick['exp']}, {left}d) is {pick['delta']:.2f}Δ at {pick['ask']:.2f}, {_money(each)} a contract"
+            if ctx.get("paper"):
+                room = cap["freeCash"] - leaps_spent
+                k = min(n, int(room // each)) if room > 0 else 0
+                if k >= 1:
+                    out.append({
+                        "key": f"leaps|{sym}|{pick['strike']}|{pick['exp']}",
+                        "kind": "leaps", "symbol": sym, "strike": pick["strike"], "expiration": pick["exp"], "qty": k, "price": pick["ask"],
+                        "delta": pick["delta"], "dte": left,
+                        "title": f"Buy {k} × {sym} ${pick['strike']:g} call ({pick['exp']}, {left}d)",
+                        "detail": f"{shares:g} shares with no long call under them: {quote}." + (f" Cash covers {k} of {n}." if k < n else ""),
+                        "amount": round(each * k, 2),
+                        "rule": "LEAPS on shares",
+                    })
+                    leaps_spent += each * k
+                    continue
+                why = f" Today {quote}; free cash is {_money(max(room, 0.0))}, so it waits."
+            else:
+                why = f" Today {quote}."
+        elif any(e.get("leapsChain") for e in lots):
+            why = " No expiration is 420–480 days out today, so there is nothing to buy yet."
+        out.append({"key": f"note|leaps|{sym}", "kind": "note", "symbol": sym,
+                    "title": f"Buy {n} × {sym} ~0.75Δ LEAPS call, ~450 days out",
+                    "detail": f"{shares:g} shares with no long call under them. The study pairs each 100 shares with a deep call "
+                              f"(0.75 delta, 420–480 days) bought right away — waiting for a MACD turn did worse — and sells it "
+                              f"when the shares are called away or it gets within 90 days. Skip this for shares you hold long-term." + why,
+                    "rule": "LEAPS on shares"})
+    cap = {**cap, "freeCash": cap["freeCash"] - leaps_spent}
 
     # 2. New CSPs from the scan: every name that qualifies, in queue order.
     # Capital goes in weighted rounds — each round a name takes 1 contract, 2 at
@@ -790,9 +884,6 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
     # 3. Covered calls on 100+ shares with no call on. And a call that is on but has given up
     #    80% of its credit: bought back and replaced, only when the rule has a call to replace it with.
     called = {o["symbol"] for o in acct["options"] if o["side"] == "short" and o["optionType"] == "call"}
-    by_sym: dict[str, list[dict]] = {}
-    for e in acct["equities"]:
-        by_sym.setdefault(e["symbol"], []).append(e)
     for sym, lots in by_sym.items():
         shares = sum(e["qty"] for e in lots)
         if shares < 100 or sym in CASH_EQUIVALENTS:
@@ -845,20 +936,7 @@ def build(ctx: dict, account_id: str | None = None, today: date | None = None, e
             **({"expiration": pick["exp"]} if pick.get("exp") else {}),   # the full list carries the real date
         })
 
-    # 4. LEAPS on assigned shares: the study buys one ~0.75-delta call ~450 days out
-    #    per 100 shares (a note: the bridge doesn't price LEAPS chains for the trader).
-    long_calls = {o["symbol"] for o in acct["options"] if o["side"] == "long" and o["optionType"] == "call"}
-    for sym, lots in by_sym.items():
-        shares = sum(e["qty"] for e in lots)
-        if shares < 100 or sym in long_calls or sym in CASH_EQUIVALENTS:
-            continue
-        n = int(shares // 100)
-        out.append({"key": f"note|leaps|{sym}", "kind": "note", "symbol": sym,
-                    "title": f"Buy {n} × {sym} ~0.75Δ LEAPS call, ~450 days out",
-                    "detail": f"{shares:g} shares with no long call under them. The study pairs each 100 shares with a deep call "
-                              f"(0.75 delta, 420–480 days) bought right away — waiting for a MACD turn did worse — and sells it "
-                              f"when the shares are called away or it gets within 90 days. Skip this for shares you hold long-term.",
-                    "rule": "LEAPS on shares"})
+    # 4. (LEAPS on assigned shares are step 1e, ahead of the new puts.)
 
     # 5. Notes: outside the rules.
     if capped:

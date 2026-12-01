@@ -25,6 +25,10 @@ applies to the live account, but to this one, and books the trades itself:
                 paid for at its debit, sold or settled as one position; each sale
                 writes data/manual/leaps-closed.json or spreads-closed.json
 
+  * LEAPS     -> one long call per 100 assigned shares (suggest.py step 1e), paid for from
+                cash plus the VIX margin allowance; sold when the shares are gone or it is
+                within 90 days. `paper.py leaps-book` books ones dated in the past.
+
 So the account's value, open P/L, realized P/L and history all appear in the
 dashboard like any other account, filtered to Auto Trader. The dashboard's
 Trader page shows the trade log (data/trader-paper.json). Nothing here touches
@@ -364,6 +368,15 @@ def _find_long_put(acct: dict, s: dict, lone: bool = False) -> dict | None:
     return None
 
 
+def _find_long_call(acct: dict, symbol: str, s: dict | None = None) -> dict | None:
+    """A long call on the name (a LEAPS); with `s`, the one at that strike and expiration."""
+    for p in acct["positions"]:
+        if p.get("type") == "option" and not p.get("pair") and p["side"] == "long" and p["optionType"] == "call" and p["symbol"] == symbol \
+                and (s is None or (abs(float(p["strike"]) - float(s["strike"])) < 1e-6 and p["expiration"] == s["expiration"])):
+            return p
+    return None
+
+
 def _find_pair(acct: dict, s: dict) -> tuple[dict | None, dict | None]:
     """Both legs of the bought put spread a suggestion names."""
     for lg in acct["positions"]:
@@ -422,6 +435,27 @@ def apply(data_dir: str, acct: dict, suggestions: list[dict], today: date, when:
             acct["positions"].append({"id": _new_id(), "type": "option", "symbol": s["symbol"], "optionType": "call", "side": "short",
                                       "qty": s["qty"], "strike": s["strike"], "expiration": exp, "premium": s["price"], "openedAt": today.isoformat()})
             out.append(_entry("cc", f"Sold {s['qty']} × {s['symbol']} ${s['strike']:g} call ({exp}) at {s['price']:.2f}", s["price"] * MULT * s["qty"], when, symbol=s["symbol"], rule=s.get("rule")))
+        elif k == "leaps":
+            if _find_long_call(acct, s["symbol"]):
+                continue  # already bought (the bridge's view lagged a pass)
+            cost = float(s["price"]) * MULT * s["qty"]
+            acct["positions"].append({"id": _new_id(), "type": "option", "symbol": s["symbol"], "optionType": "call", "side": "long",
+                                      "qty": s["qty"], "strike": s["strike"], "expiration": s["expiration"], "premium": float(s["price"]), "openedAt": today.isoformat()})
+            acct["cash"] -= cost   # sized by the rule against free cash, which includes the VIX margin allowance: cash may go below zero
+            out.append(_entry("leaps", f"Bought {s['qty']} × {s['symbol']} ${s['strike']:g} call ({s['expiration']}) at {float(s['price']):.2f} — LEAPS on shares", -cost, when,
+                              symbol=s["symbol"], rule=s.get("rule")))
+        elif k == "leaps-close":
+            p = _find_long_call(acct, s["symbol"], s)
+            if not p:
+                continue
+            price = float(s["price"])
+            proceeds = price * MULT * p["qty"]
+            realized = proceeds - p["premium"] * MULT * p["qty"]
+            _closed_long(data_dir, p, price, today.isoformat(), "closed_profit" if realized >= 0 else "closed_loss")
+            acct["cash"] += proceeds
+            acct["positions"] = [x for x in acct["positions"] if x is not p]
+            out.append(_entry("leaps-close", f"Sold {p['qty']} × {p['symbol']} ${p['strike']:g} call at {price:.2f} — LEAPS, {s.get('reason') or 'rule'}: {'+' if realized >= 0 else '−'}{abs(realized):,.0f}",
+                              realized, when, symbol=p["symbol"], rule=s.get("rule")))
         elif k == "hedge":
             # The long-dated hedge buys once a day; each of the playbook's pieces once (by its key).
             pb = s.get("book") == "playbook"
@@ -518,7 +552,7 @@ def run(ctx: dict, data_dir: str, entries: bool, today: date, vix: float | None,
 
     trades += settle_expired(data_dir, acct, snap_acct, today, when)
     view = snap_acct or _synthetic(acct)
-    ctx_paper = {**ctx, "snapshot": {"data": {PAPER_ID: view}}}
+    ctx_paper = {**ctx, "snapshot": {"data": {PAPER_ID: view}}, "paper": True}   # "paper": this account trades its LEAPS
     # The paper book's high-water mark starts at its starting cash, so a book that has not
     # yet beaten what it was funded with is not "at a high" (its view has little history).
     ctx.setdefault("hwm", {}).setdefault(PAPER_ID, {"high": CASH, "at": when, "source": "starting cash"})
@@ -532,13 +566,14 @@ def run(ctx: dict, data_dir: str, entries: bool, today: date, vix: float | None,
             traded_today.add(f"pb|{t.get('key')}" if t.get("book") == "playbook" else "hedge")
         elif t.get("kind") == "hedge-close" and t.get("key"):
             traded_today.add(f"sold|{t['key']}")
-    trades += apply(data_dir, acct, [s for s in sug if s["kind"] in ("csp", "close", "cc-close", "cc", "hedge", "hedge-close")], today, when, traded_today)
+    trades += apply(data_dir, acct, [s for s in sug if s["kind"] in ("csp", "close", "cc-close", "cc", "leaps", "leaps-close", "hedge", "hedge-close")], today, when, traded_today)
     save_account(data_dir, acct)
 
     opts = [p for p in acct["positions"] if p.get("type") == "option"]
     meta = {"asOf": when, "accountId": PAPER_ID, "label": LABEL, "startingCash": CASH, "cash": _r2(acct["cash"]),
             "totalValue": _r2(float((view.get("summary") or {}).get("totalValue") or acct["cash"])),
-            "puts": sum(1 for p in opts if p["optionType"] == "put"), "calls": sum(1 for p in opts if p["optionType"] == "call"),
+            "puts": sum(1 for p in opts if p["optionType"] == "put"), "calls": sum(1 for p in opts if p["optionType"] == "call" and p["side"] == "short"),
+            "leaps": sum(1 for p in opts if p["optionType"] == "call" and p["side"] == "long"),
             "shareLots": sum(1 for p in acct["positions"] if p.get("type") == "stock"),
             "priced": snap_acct is not None, "entries": entries, "trades": len(trades)}
     _write(log_path, {"meta": meta, "trades": trades[-KEEP:]})
@@ -622,6 +657,15 @@ def undo(data_dir: str, since: str, until: str | None = None) -> list[str]:
                                       "qty": rec["contracts"], "strike": rec["strike"], "expiration": rec["expiration"], "premium": rec["creditPerShare"], "openedAt": rec.get("openedAt")})
             acct["cash"] -= rec["realizedPnl"]
             out.append(f"undid {text}")
+        elif kind == "leaps":
+            row = _find_long_call(acct, sym)
+            if not row:
+                out.append(f"skip  {text} (position no longer on the book)")
+                keep_ids.add(id(t))
+                continue
+            acct["positions"] = [p for p in acct["positions"] if p is not row]
+            acct["cash"] += row["premium"] * MULT * row["qty"]
+            out.append(f"undid {text}")
         elif kind == "hedge":
             rows = [p for p in acct["positions"] if p.get("type") == "option" and p["side"] == "long" and p["optionType"] == "put" and p["symbol"] == sym]
             row = max(rows, key=lambda p: p.get("openedAt") or "") if rows else None
@@ -632,7 +676,7 @@ def undo(data_dir: str, since: str, until: str | None = None) -> list[str]:
             acct["positions"] = [p for p in acct["positions"] if p is not row]
             acct["cash"] += row["premium"] * MULT * row["qty"]
             out.append(f"undid {text}")
-        elif kind == "hedge-close":
+        elif kind in ("hedge-close", "leaps-close"):
             path = os.path.join(data_dir, MANUAL_DIR, "leaps-closed.json")
             doc = _read(path, None) or {"closed": []}
             recs = [r for r in doc.get("closed", []) if r.get("symbol") == sym and r.get("accountId") == PAPER_ID and r.get("outcome") in ("closed_profit", "closed_loss")]
@@ -657,11 +701,64 @@ def undo(data_dir: str, since: str, until: str | None = None) -> list[str]:
     return out or ["nothing in that window"]
 
 
+# ---- LEAPS dated in the past ---------------------------------------------------------
+def book_leaps(data_dir: str, specs: list[str]) -> list[str]:
+    """Book LEAPS purchases dated in the past: what the rule would have bought on the day
+    shares were assigned, at that day's price (the trader has no option prices for past days,
+    so these come from outside). One purchase per argument, SYMBOL:STRIKE:EXPIRATION:QTY:PRICE:DATE.
+    A name that already has a long call is left alone, so the same line run twice changes
+    nothing; `undo` reverses these like any other trade. Returns one line per purchase.
+
+        docker compose exec trader python /opt/trader/paper.py leaps-book INTC:55:2028-01-21:4:17.35:2026-11-02
+    """
+    acct = ensure_account(data_dir)
+    log_path = os.path.join(data_dir, LOG_FILE)
+    log = _read(log_path, None) or {"trades": []}
+    when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    out: list[str] = []
+    new: list[dict] = []
+    for spec in specs:
+        try:
+            sym, strike_s, exp, qty_s, price_s, day = spec.split(":")
+            sym, strike, qty, price = sym.strip().upper(), float(strike_s), int(qty_s), float(price_s)
+            date.fromisoformat(exp)
+            date.fromisoformat(day)
+            if not sym or qty < 1 or price <= 0 or strike <= 0:
+                raise ValueError(spec)
+        except ValueError:
+            out.append(f"skip  {spec} (expected SYMBOL:STRIKE:EXPIRATION:QTY:PRICE:DATE)")
+            continue
+        if _find_long_call(acct, sym):
+            out.append(f"skip  {sym} (already has a long call)")
+            continue
+        shares = sum(p.get("qty", 0) for p in acct["positions"] if p.get("type") == "stock" and p.get("symbol") == sym)
+        if shares < MULT * qty:
+            out.append(f"skip  {sym} ({shares:g} shares on the book, {qty} contracts asked)")
+            continue
+        cost = price * MULT * qty
+        acct["positions"].append({"id": _new_id(), "type": "option", "symbol": sym, "optionType": "call", "side": "long",
+                                  "qty": qty, "strike": strike, "expiration": exp, "premium": price, "openedAt": day})
+        acct["cash"] -= cost
+        text = f"Bought {qty} × {sym} ${strike:g} call ({exp}) at {price:.2f} — LEAPS on shares, back-dated to {day}"
+        new.append(_entry("leaps", text, -cost, when, symbol=sym, rule="LEAPS on shares", backdated=day))
+        out.append(f"booked {text}: -{cost:,.0f}")
+    if new:
+        save_account(data_dir, acct)
+        _write(log_path, {"meta": {**(log.get("meta") or {}), "cash": _r2(acct["cash"])}, "trades": (list(log.get("trades") or []) + new)[-KEEP:]})
+        out.append(f"cash now {acct['cash']:,.2f}")
+    return out or ["nothing to book"]
+
+
 if __name__ == "__main__":
     import sys
 
+    _data = os.environ.get("APP_DATA_DIR", "/app/data")
     if len(sys.argv) >= 3 and sys.argv[1] == "undo":
-        for line in undo(os.environ.get("APP_DATA_DIR", "/app/data"), sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None):
+        for line in undo(_data, sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None):
+            print(line)
+    elif len(sys.argv) >= 3 and sys.argv[1] == "leaps-book":
+        for line in book_leaps(_data, sys.argv[2:]):
             print(line)
     else:
         print("usage: paper.py undo <since-iso-utc> [until-iso-utc]")
+        print("       paper.py leaps-book SYMBOL:STRIKE:EXPIRATION:QTY:PRICE:DATE [...]")
