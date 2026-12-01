@@ -19,7 +19,7 @@ What it suggests:
 - on top of that hedge, the client hedge playbook (`playbook.py`, the rules the dashboard's Hedge Desk reads): a dial with four settings (Calm,
   Uneasy, Stressed, Crisis) set from VXN, VIX, the VIX curve and the drawdown; a quarterly budget by setting (1.75%, 2.5%, 0.75%, 0.25% of the
   account) under a 5% yearly cap counted as net cost and a 3% limit on premium at risk; QQQ and SMH puts, put spreads and crisis spreads bought
-  in pieces (a third on each of three Fridays in Calm, two halves three days apart in Uneasy, a quarter on a day QQQ is down 1% in Stressed, one
+  in pieces (a third on each of three Fridays in Calm, two halves three days apart in Uneasy, two halves two days apart on any day in Stressed, green days included, with a third clip only on a 3% down day or a new low (the Nov 30 2026 release; before it, down days only), one
   floor put in Crisis), each with a skip line, priced from the chains in `data/hedge-desk.json` or `data/hedge-desk-sensa.json`; and a cash-in
   ladder checked on every pass (a far put: 30% at 2×, 30% at 4×, the rest at VIX 40 or rolled 30 days out; a spread: half at 2×, all at 80% of
   its width or VIX 40, rolled 10 days out while it is paying). A put bought five months out or more is the long-dated hedge above, not the

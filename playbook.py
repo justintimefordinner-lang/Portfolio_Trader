@@ -48,6 +48,8 @@ NAMES = ("Calm", "Uneasy", "Stressed", "Crisis")
 # Share of the account per quarter, by setting (the backtest's $1,750 / $2,500 / $750 / $250 per $100k).
 Q_BUDGET = (0.0175, 0.025, 0.0075, 0.0025)
 CATCH_UP = 0.02        # Stressed, when the hedges owned are worth under 1% of the account
+STRESS_GAP = 2         # Stressed: days between clips ("two clips 2-3 days apart")
+STRESS_THIRD_DROP = 0.03   # Stressed: the third clip waits for QQQ down this much on the day, or a new low
 YEAR_CAP = 0.05        # of the account, net cost (the owner's reading: open premium plus closed net loss)
 BOOK_CAP = 0.03        # most premium at risk in open hedges
 BASE_TENOR = 150       # a put bought this many days out or more is the long-dated hedge, not the playbook's
@@ -452,8 +454,9 @@ def round_buys(setting: int, m: dict, bud: dict, st: dict, today: date, lots: li
     """The pieces this setting buys today, as (kind, fund, dollars), plus the dollars and
     skip line of the VIX call spread that goes with them. Moves the pacing in `st` on:
     Calm buys a third on each of three Fridays (more any week VIX is under 15), Uneasy
-    two halves three days apart, Stressed a quarter on a day QQQ is down 1%, Crisis one
-    floor put. Nothing is bought on a day VIX or VXN is up 15%."""
+    two halves three days apart, Stressed two halves two days apart on any day, green ones
+    included, and a third clip only on a 3% down day or a new low, Crisis one floor put.
+    Nothing is bought on a day VIX or VXN is up 15%."""
     qk = _quarter(today)
     if st.get("q") != qk:
         st["q"], st["calmRounds"] = qk, 0
@@ -488,9 +491,25 @@ def round_buys(setting: int, m: dict, bud: dict, st: dict, today: date, lots: li
                 rest = amt - far - vpart
                 buys = ([("farU", "QQQ", far)] if far > 0 else []) + [("spread", "QQQ", rest * (1 - smh)), ("spread", "SMH", rest * smh)]
     elif setting == 2:
+        # The Nov 30 2026 release: any day the crisis spread is under its skip line, up days
+        # included (the same hedge costs less on a green day). Two clips at least STRESS_GAP
+        # days apart; a third only on a 3%+ down day or a new low. A clip counts once it is
+        # priced under its skip line (suggestions() moves stressClips on), so an over-priced
+        # day uses nothing up. The release before it bought only on down days.
         qqq = (st.get("qqq") or {})
-        if not jump and qqq.get("prev") and qqq.get("px") and qqq["px"] <= 0.99 * qqq["prev"]:
-            piece = min(room, per_q / 4)
+        px, prev = qqq.get("px"), qqq.get("prev")
+        if st.get("stressQ") != qk:
+            st["stressQ"], st["stressClips"], st["stressLast"], st["stressLow"] = qk, 0, None, None
+        low = st.get("stressLow")
+        new_low = bool(px and low and px < low)
+        if px:
+            st["stressLow"] = min(low, px) if low else px
+        clips = int(st.get("stressClips") or 0)
+        last = st.get("stressLast")
+        waited = last is None or _dte(today.isoformat(), date.fromisoformat(last)) >= STRESS_GAP
+        hard_day = new_low or bool(px and prev and px <= (1 - STRESS_THIRD_DROP) * prev)
+        if not jump and waited and (clips < 2 or (clips == 2 and hard_day)):
+            piece = min(room, per_q / 2)
             if piece > 0:
                 vpart, vmax = (0.15 * piece, 2.25) if vix_ok and front < 27 else (0.0, None)
                 main = piece - vpart
@@ -613,6 +632,8 @@ def suggestions(ctx: dict, acct_id: str, acct: dict, high: float, today: date, e
                        f"the data folder carries no VIX option chain."),
             "amount": round(vpart, 2), "rule": f"playbook: {NAMES[setting]}",
         })
+    if setting == 2 and any(i["kind"] == "hedge" for i in items):
+        st["stressClips"], st["stressLast"] = int(st.get("stressClips") or 0) + 1, day   # a clip is used once it is priced under its skip line
     st["plan"] = {"day": day, "items": items}
     st["dial"] = setting
     return _join(out, items)

@@ -415,6 +415,38 @@ def main() -> int:
     cj = pctx()
     cj["desk"]["vol"]["vxnChgPct"] = 16.0
     check("never on a day VIX or VXN is up 15%", not [s for s in suggest.build(cj, "PB1", today=pfri, entries=True) if s["kind"] == "hedge"])
+    # Stressed (VXN 33, VIX 24), $1M with no hedges on: the catch-up budget is 2% = $20,000, in two halves of $10,000.
+    # The Nov 30 2026 release buys the crisis spread on any day it is under its skip line; the QQQ one is at 4.30 (line 5.20), SMH at 5.80 (line 7.04).
+    def sctx(px=650.0):
+        c = pctx(vix=24.0, vxn=33.0)
+        c["desk"]["chains"] = {"QQQ": {"sym": "QQQ", "price": px, "puts": [row(56, 585, 5.0, 5.3), row(56, 520, 0.9, 1.2)]},
+                               "SMH": {"sym": "SMH", "price": 440.0, "puts": [row(56, 395, 7.0, 7.3), row(56, 350, 1.4, 1.7)]}}
+        return c
+    c5 = sctx()
+    pmon = pfri + timedelta(days=3)   # a Monday: Stressed does not wait for a Friday
+    hb = lambda r: sorted((s["symbol"], s.get("pb"), s["qty"]) for s in r if s["kind"] == "hedge")
+    g1 = suggest.build(c5, "PB1", today=pmon, entries=True)
+    check("Stressed buys its first clip on a flat or green day: crisis spreads on QQQ and SMH, no down day needed",
+          [x[:2] for x in hb(g1)] == [("QQQ", "crisis"), ("SMH", "crisis")] and c5["pb"]["PB1"]["stressClips"] == 1, str([(s["title"], s.get("qty")) for s in g1]))
+    c5["desk"]["chains"]["QQQ"]["price"] = 655.0   # up the next day
+    check("the next day is too soon for the second clip (two days apart)", not hb(suggest.build(c5, "PB1", today=pmon + timedelta(days=1), entries=True)))
+    g2 = suggest.build(c5, "PB1", today=pmon + timedelta(days=2), entries=True)
+    check("two days later the second clip goes in, on an up day", bool(hb(g2)) and c5["pb"]["PB1"]["stressClips"] == 2, str([(s["title"], s.get("qty")) for s in g2]))
+    c5["desk"]["chains"]["QQQ"]["price"] = 652.0
+    check("a third clip does not go in on an ordinary day", not hb(suggest.build(c5, "PB1", today=pmon + timedelta(days=4), entries=True)) and c5["pb"]["PB1"]["stressClips"] == 2)
+    st5 = {"q": "2026Q4", "stressQ": "2026Q4", "stressClips": 2, "stressLast": pmon.isoformat(), "stressLow": 640.0, "qqq": {"px": 630.0, "prev": 652.0}}
+    bud5 = {"room": 5_000.0, "quarter": 20_000.0}
+    m5 = mk(vix=24.0, vxn=33.0, front=22.0)
+    third = playbook.round_buys(2, m5, bud5, st5, pmon + timedelta(days=7), [], 9.0)[0]
+    check("a third clip goes in on a 3% down day (or a new low), limited to the room left", [k for k, _, _ in third] == ["crisis", "crisis"] and abs(sum(d for _, _, d in third) - 5_000.0) < 1e-6, str(third))
+    st5b = {**st5, "stressLow": 600.0, "qqq": {"px": 648.0, "prev": 652.0}}
+    check("no third clip on a small down day above the low", not playbook.round_buys(2, m5, bud5, st5b, pmon + timedelta(days=7), [], 9.0)[0])
+    st5c = {**st5, "stressClips": 3}
+    check("after the third clip, nothing more this quarter", not playbook.round_buys(2, m5, bud5, st5c, pmon + timedelta(days=7), [], 9.0)[0])
+    c6 = sctx()
+    c6["desk"]["chains"]["QQQ"]["puts"] = [row(56, 585, 6.6, 6.9), row(56, 520, 0.9, 1.2)]
+    c6["desk"]["chains"]["SMH"]["puts"] = [row(56, 395, 9.0, 9.3), row(56, 350, 1.4, 1.7)]
+    check("a day every crisis spread is over its skip line buys nothing and uses no clip", not hb(suggest.build(c6, "PB1", today=pmon, entries=True)) and not c6["pb"]["PB1"].get("stressClips"), str(c6["pb"]["PB1"]))
     cs = pctx()
     cs["desk"]["meta"]["asOf"] = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(timespec="seconds")
     check("a chain five hours old prices nothing; the round waits for a fresh one", not suggest.build(cs, "PB1", today=pfri, entries=True) and "plan" not in cs["pb"]["PB1"])
