@@ -499,13 +499,35 @@ def main() -> int:
     check("two days later the second clip goes in, on an up day", bool(hb(g2)) and c5["pb"]["PB1"]["stressClips"] == 2, str([(s["title"], s.get("qty")) for s in g2]))
     c5["desk"]["chains"]["QQQ"]["price"] = 652.0
     check("a third clip does not go in on an ordinary day", not hb(suggest.build(c5, "PB1", today=pmon + timedelta(days=4), entries=True)) and c5["pb"]["PB1"]["stressClips"] == 2)
-    st5 = {"q": "2026Q4", "stressQ": "2026Q4", "stressClips": 2, "stressLast": pmon.isoformat(), "stressLow": 640.0, "qqq": {"px": 630.0, "prev": 652.0}}
+    st5 = {"q": "2026Q4", "stressQ": "2026Q4", "stressClips": 2, "stressLast": pmon.isoformat(), "funds": {"QQQ": {"last": 630.0, "close": 652.0, "low": 640.0, "newLow": False}, "SMH": {"last": 430.0, "close": 432.0, "low": 420.0, "newLow": False}}}
     bud5 = {"room": 5_000.0, "quarter": 20_000.0}
     m5 = mk(vix=24.0, vxn=33.0, front=22.0)
     third = playbook.round_buys(2, m5, bud5, st5, pmon + timedelta(days=7), [], 9.0)[0]
     check("a third clip goes in on a 3% down day (or a new low), limited to the room left", [k for k, _, _ in third] == ["crisis", "crisis"] and abs(sum(d for _, _, d in third) - 5_000.0) < 1e-6, str(third))
-    st5b = {**st5, "stressLow": 600.0, "qqq": {"px": 648.0, "prev": 652.0}}
+    f5 = lambda q_last, q_new=False, s_new=False: {"QQQ": {"last": q_last, "close": 652.0, "low": 600.0, "newLow": q_new}, "SMH": {"last": 430.0, "close": 432.0, "low": 420.0, "newLow": s_new}}
+    st5b = {**st5, "funds": f5(648.0)}
     check("no third clip on a small down day above the low", not playbook.round_buys(2, m5, bud5, st5b, pmon + timedelta(days=7), [], 9.0)[0])
+    # A new low is the fund's own close under its lowest close of the selloff: QQQ's for the QQQ piece, SMH's for the SMH piece (60/40 toward SMH here).
+    third_q = playbook.round_buys(2, m5, bud5, {**st5, "funds": f5(648.0, q_new=True)}, pmon + timedelta(days=7), [], 9.0)[0]
+    check("a new closing low on QQQ alone buys the QQQ piece of the third clip, not the SMH piece", [(s, round(d)) for _, s, d in third_q] == [("QQQ", 2000)], str(third_q))
+    third_s = playbook.round_buys(2, m5, bud5, {**st5, "funds": f5(648.0, s_new=True)}, pmon + timedelta(days=7), [], 9.0)[0]
+    check("a new closing low on SMH alone buys the SMH piece only", [(s, round(d)) for _, s, d in third_s] == [("SMH", 3000)], str(third_s))
+    check("a new low does not lift the 15% rule", not playbook.round_buys(2, {**m5, "jump": True}, bud5, {**st5, "funds": f5(630.0, q_new=True, s_new=True)}, pmon + timedelta(days=7), [], 9.0)[0])
+    fc = lambda q, s, pq, ps: {"QQQ": {"price": q, "prevClose": pq}, "SMH": {"price": s, "prevClose": ps}}
+    stt = {"stressLow": 660.0}
+    playbook.track_funds(stt, fc(650.0, 440.0, 652.0, 441.0), "2026-12-01", 2)
+    check("the lowest close starts from the first close seen (QQQ's from the low the last release kept, used once)",
+          stt["funds"]["QQQ"]["low"] == 652.0 and stt["funds"]["QQQ"]["newLow"] and stt["funds"]["SMH"]["low"] == 441.0 and not stt["funds"]["SMH"]["newLow"] and "stressLow" not in stt, str(stt))
+    playbook.track_funds(stt, fc(640.0, 445.0, 648.0, 443.0), "2026-12-02", 2)
+    check("a close under the lowest close of the selloff is a new low, for that fund only",
+          stt["funds"]["QQQ"]["newLow"] and stt["funds"]["QQQ"]["low"] == 648.0 and not stt["funds"]["SMH"]["newLow"] and stt["funds"]["SMH"]["low"] == 441.0, str(stt))
+    playbook.track_funds(stt, fc(600.0, 400.0, 648.0, 443.0), "2026-12-02", 2)
+    check("a price under the low during the day is not a new low: only a close counts",
+          not stt["funds"]["SMH"]["newLow"] and stt["funds"]["SMH"]["low"] == 441.0 and stt["funds"]["SMH"]["last"] == 400.0, str(stt))
+    playbook.track_funds(stt, fc(610.0, 405.0, None, None), "2026-12-03", 2)
+    check("a feed without the previous close uses the last price seen the day before", stt["funds"]["SMH"]["close"] == 400.0 and stt["funds"]["SMH"]["newLow"] and stt["funds"]["QQQ"]["low"] == 600.0, str(stt))
+    playbook.track_funds(stt, fc(660.0, 450.0, 612.0, 404.0), "2026-12-04", 0)
+    check("a Calm reading ends the selloff: the lows are cleared", stt["funds"]["QQQ"]["low"] is None and not stt["funds"]["QQQ"]["newLow"] and stt["funds"]["SMH"]["low"] is None, str(stt))
     st5c = {**st5, "stressClips": 3}
     check("after the third clip, nothing more this quarter", not playbook.round_buys(2, m5, bud5, st5c, pmon + timedelta(days=7), [], 9.0)[0])
     c6 = sctx()

@@ -17,7 +17,7 @@ Pure: it reads what the dashboard's data folder already holds (the account
 snapshot, the Hedge Desk's chains and VIX futures, the closed-trade files, what
 the user set by hand on the Hedge page) and returns suggestions. Pacing that
 cannot be read off the account (which Friday's third has been bought, when the
-last Uneasy half went in, yesterday's QQQ) lives in ctx["pb"], which trader.py
+last Uneasy half went in, each fund's last close and its lowest close of the selloff) lives in ctx["pb"], which trader.py
 keeps in /state/playbook.json.
 
 Where this follows the dashboard's Hedge Desk rather than the backtest, so the
@@ -49,7 +49,7 @@ NAMES = ("Calm", "Uneasy", "Stressed", "Crisis")
 Q_BUDGET = (0.0175, 0.025, 0.0075, 0.0025)
 CATCH_UP = 0.02        # Stressed, when the hedges owned are worth under 1% of the account
 STRESS_GAP = 2         # Stressed: days between clips ("two clips 2-3 days apart")
-STRESS_THIRD_DROP = 0.03   # Stressed: the third clip waits for QQQ down this much on the day, or a new low
+STRESS_THIRD_DROP = 0.03   # Stressed: the third clip waits for QQQ down this much on the day, or a new low (see track_funds)
 YEAR_CAP = 0.05        # of the account, net cost (the owner's reading: open premium plus closed net loss)
 BOOK_CAP = 0.03        # most premium at risk in open hedges
 BASE_TENOR = 150       # a put bought this many days out or more is the long-dated hedge, not the playbook's
@@ -143,7 +143,7 @@ def _chain(c) -> dict | None:
     if not isinstance(c, dict) or _f(c.get("price")) <= 0:
         return None
     puts = [p for p in c.get("puts") or [] if isinstance(p, dict) and p.get("exp") and _f(p.get("strike")) > 0 and _f(p.get("ask")) > 0]
-    return {"sym": c.get("sym"), "price": float(c["price"]), "puts": puts} if puts else None
+    return {"sym": c.get("sym"), "price": float(c["price"]), "prevClose": _pos(c.get("prevClose")), "puts": puts} if puts else None
 
 
 def market(ctx: dict, now: datetime | None = None) -> dict:
@@ -446,6 +446,35 @@ def quote(kind: str, sym: str, chain: dict | None, dollars: float, today: date) 
             "skipped": skipped, "n": 0 if skipped else int(dollars // (per * MULT)), "dollars": dollars}
 
 
+def track_funds(st: dict, chains: dict, day: str, setting: int | None) -> None:
+    """QQQ's and SMH's last close, and each one's lowest close since the selloff began,
+    in st["funds"]. A "new low" is the fund closing below its lowest close since the
+    current selloff began: not a 52-week low, not a price touched during the day, and
+    not the account's value. QQQ's low speaks for QQQ hedges and SMH's for SMH hedges.
+    The selloff is the stretch since the dial last read Calm; a Calm reading clears the
+    lows. A day's close is known the next market day: the feed's previous close, or
+    (older feeds) the last price seen the day before."""
+    funds = st.setdefault("funds", {})
+    kept = st.pop("stressLow", None)   # QQQ's low from the release before this one: used once, as the starting low
+    for sym in ("QQQ", "SMH"):
+        c = chains.get(sym) or {}
+        px = c.get("price")
+        if not px:
+            continue
+        rec = funds.get(sym) or {}
+        if rec.get("day") != day:
+            close = c.get("prevClose") or rec.get("last")
+            low = rec.get("low") or (kept if sym == "QQQ" else None)
+            new = bool(close and low and close < low)
+            if setting == 0:
+                low, new = None, False
+            elif close:
+                low = min(low, close) if low else close
+            rec = {"day": day, "close": close, "low": low, "newLow": new}
+        rec["last"] = px
+        funds[sym] = rec
+
+
 def _quarter(today: date) -> str:
     return f"{today.year}Q{(today.month - 1) // 3 + 1}"
 
@@ -455,8 +484,10 @@ def round_buys(setting: int, m: dict, bud: dict, st: dict, today: date, lots: li
     skip line of the VIX call spread that goes with them. Moves the pacing in `st` on:
     Calm buys a third on each of three Fridays (more any week VIX is under 15), Uneasy
     two halves three days apart, Stressed two halves two days apart on any day, green ones
-    included, and a third clip only on a 3% down day or a new low, Crisis one floor put.
-    Nothing is bought on a day VIX or VXN is up 15%."""
+    included, and a third clip only on a 3% down day or a new low (track_funds says what
+    a new low is; a fund's piece needs its own fund's), Crisis one floor put. In every
+    setting nothing is bought on a day VIX or VXN is up 15%: buying on any day does not
+    lift that."""
     qk = _quarter(today)
     if st.get("q") != qk:
         st["q"], st["calmRounds"] = qk, 0
@@ -496,24 +527,23 @@ def round_buys(setting: int, m: dict, bud: dict, st: dict, today: date, lots: li
         # days apart; a third only on a 3%+ down day or a new low. A clip counts once it is
         # priced under its skip line (suggestions() moves stressClips on), so an over-priced
         # day uses nothing up. The release before it bought only on down days.
-        qqq = (st.get("qqq") or {})
-        px, prev = qqq.get("px"), qqq.get("prev")
+        funds = st.get("funds") or {}
+        qqq = funds.get("QQQ") or {}
+        px, prev = qqq.get("last"), qqq.get("close")
         if st.get("stressQ") != qk:
-            st["stressQ"], st["stressClips"], st["stressLast"], st["stressLow"] = qk, 0, None, None
-        low = st.get("stressLow")
-        new_low = bool(px and low and px < low)
-        if px:
-            st["stressLow"] = min(low, px) if low else px
+            st["stressQ"], st["stressClips"], st["stressLast"] = qk, 0, None
         clips = int(st.get("stressClips") or 0)
         last = st.get("stressLast")
         waited = last is None or _dte(today.isoformat(), date.fromisoformat(last)) >= STRESS_GAP
-        hard_day = new_low or bool(px and prev and px <= (1 - STRESS_THIRD_DROP) * prev)
-        if not jump and waited and (clips < 2 or (clips == 2 and hard_day)):
+        down = bool(px and prev and px <= (1 - STRESS_THIRD_DROP) * prev)      # QQQ against yesterday's close
+        hard = {s: down or bool((funds.get(s) or {}).get("newLow")) for s in ("QQQ", "SMH")}
+        if not jump and waited and (clips < 2 or (clips == 2 and any(hard.values()))):
             piece = min(room, per_q / 2)
             if piece > 0:
                 vpart, vmax = (0.15 * piece, 2.25) if vix_ok and front < 27 else (0.0, None)
                 main = piece - vpart
-                buys = [("crisis", "QQQ", main * (1 - smh)), ("crisis", "SMH", main * smh)]
+                # The third clip buys a fund's share only when that fund's own day calls for it.
+                buys = [("crisis", s, main * w) for s, w in (("QQQ", 1 - smh), ("SMH", smh)) if clips < 2 or hard[s]]
     elif setting == 3:
         if room > 0 and not any(l["kind"] == "floor" for l in lots):
             buys = [("floor", "QQQ", room)]
@@ -597,16 +627,15 @@ def suggestions(ctx: dict, acct_id: str, acct: dict, high: float, today: date, e
             if q and not q["skipped"] and q["n"] >= 1:
                 out.append(_buy_row(q, q["n"], setting, f"The roll's other half, sized to the {_money(act['basis'])} the old hedge cost."))
 
+    day = today.isoformat()
+    if fresh:
+        track_funds(st, chains, day, setting)
+
     if not entries or setting is None or bud is None:
         st["dial"] = setting
         return out
 
     # 2. Today's round, built once a day and repeated on the day's later slots so it stands.
-    day = today.isoformat()
-    qqq_px = (chains.get("QQQ") or {}).get("price")
-    track = st.get("qqq") or {}
-    if qqq_px and fresh and track.get("day") != day:
-        st["qqq"] = {"day": day, "px": qqq_px, "prev": track.get("px")}
     plan = st.get("plan") or {}
     if plan.get("day") == day:
         return _join(out, plan.get("items") or [])
