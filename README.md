@@ -100,3 +100,31 @@ curl -fsSL https://raw.githubusercontent.com/justintimefordinner-lang/Portfolio_
 Then `~/sensa_mcp.sh login`, and `~/sensa_mcp.sh tools` to list what the server offers. `probe` samples the quote and chain tools
 into `~/sensa-probe.txt`, trimmed. `status` shows when the token
 expires; `logout` revokes and deletes it.
+
+## Spread Desk (optional, paper only)
+
+Sells same-day SPX credit spreads on two $50,000 **paper** accounts. There is no broker client in it.
+
+| Account | Who decides |
+|---|---|
+| Rules only | A fixed list of tested setups (`desk_setups.json`) and fixed risk limits |
+| Rules + agents | The same trades, but a market agent can shrink or block each one |
+
+**Every hour from 10 AM to 3 PM Eastern** three watchers measure trend, volatility and the day so far. If a tested setup fits, the desk picks a $10-wide spread near 15 delta. A trade can lose 2% of the account at most, all open trades together 10%. No new trades after a 4% loss in a day, and an account stops 10% below its high until you resume it.
+
+**The market agent** reads the watchers, headlines, economic calendar and its notes, then approves, shrinks or blocks, with a reason. **The review agent** studies the results after the close, keeps the notes, and can suggest rule changes. Suggestions go to your phone and change nothing. Neither agent can add or enlarge a trade, or touch a limit.
+
+They think with an [Ollama](https://ollama.com) model on another computer. If it is off, the agent account skips the trade.
+
+**Turn it on**
+1. `DESK_FEED=1` in `bridge-state/.env`, then restart the bridge. This makes it collect same-day SPX prices.
+2. `DESK_MODEL_URL=http://<your-pc>:11434` in `trader-state/.env`.
+3. Put `docker-compose.desk.yml` in the stack folder, add it to `COMPOSE_FILE` in `.env`, and run `docker compose up -d`.
+
+```
+docker compose exec desk python /opt/trader/desk_run.py status    # results so far
+docker compose exec desk python /opt/trader/desk_run.py pause     # no new trades
+docker compose exec desk python /opt/trader/desk_run.py resume
+```
+
+`desk_selftest.py` checks all of it offline.
