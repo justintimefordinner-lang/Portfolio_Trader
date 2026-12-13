@@ -1,10 +1,12 @@
 """desk_selftest.py — offline checks of the Spread Desk: rules, risk limits, both books over a
-made-up day, and what the agents can and cannot do. No network. Exit 0 = all passed."""
+made-up day, and what the agents can and cannot do. No outside network. Exit 0 = all passed."""
 from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from math import log, sqrt
 
@@ -143,7 +145,7 @@ def a_day() -> None:
     rb, ab = d.state["books"]["rules"], d.state["books"]["agents"]
     check("12:00, up day: one put spread proposed, though several setups may agree", len(d.state["proposals"]) == 1 and p["side"] == "put" and any("up day" in x for x in p["setups"]), d.state["proposals"])
     check("the rules account trades at once; the agent account waits for later prices", len(rb["open"]) == 1 and not ab["open"] and len(d.state["pending"]) == 1)
-    check("the bridge is asked to price the legs, including the narrower one", len(d.legs) == 3, d.legs)
+    check("the price feed is asked for the legs, including the narrower one", len(d.legs) == 3, d.legs)
     check("the agent is told size, distance and the setup's record", all(x in d.asked[0][0] for x in ("sell 1 SPX", "normal days", "Tested on 114 days")), d.asked[0][0])
     d.go(at(12, 1))
     check("the same prices don't fill it, and the hour is not proposed twice", not ab["open"] and len(d.state["proposals"]) == 1 and len(d.asked) == 1)
@@ -194,7 +196,7 @@ def trouble() -> None:
     tried("no option is quoted", chain={**good["chain"], "put": {}, "call": {}})
     d = Desk()
     d.go(at(12, 1), minutes=None)
-    check("without Schwab's minute bars, the bridge's own samples do", len(d.state["books"]["rules"]["open"]) == 1)
+    check("without Schwab's minute bars, the desk's own samples do", len(d.state["books"]["rules"]["open"]) == 1)
     d = Desk()
     d.go(at(12, 1))
     d.legs = []
@@ -297,8 +299,130 @@ def agents() -> None:
     check("given up by 9:00 the next morning", d.state["review"] is None and len(calls) == 2)
 
 
+class FakeSchwab:
+    """Answers in the shapes Schwab's market data calls use."""
+
+    def __init__(self, hour_shut=16, is_open=True, broken=()):
+        self.now, self.shut, self.is_open, self.broken, self.calls = None, hour_shut, is_open, broken, {}
+
+    def get(self, what, **q):
+        what = q.get("frequencyType", what)
+        self.calls[what] = self.calls.get(what, 0) + 1
+        if what in self.broken:
+            raise RuntimeError("503")
+        now, m = self.now, self.now.hour * 60 + self.now.minute
+        if what == "markets":
+            day = {"isOpen": self.is_open, "sessionHours": {"regularMarket": [{"start": f"{DAY}T09:30:00-05:00", "end": f"{DAY}T{self.shut}:00:00-05:00"}]}}
+            return {"equity": {"EQ": day if self.is_open else {"isOpen": False}}}
+        if what == "daily":
+            return {"candles": [{"datetime": at(0, 0, d).timestamp() * 1000, "close": v} for d, v in CLOSES.items()]}
+        if what == "minute":
+            return {"candles": [{"datetime": q["startDate"] + i * 60_000, "close": spx_at(571 + i)} for i in range(m - 569)]}
+        if what == "chains":
+            c = feed(now)["chain"]
+            return {"isDelayed": False, **{f"{s}ExpDateMap": {f"{DAY}:0": {k: [{"symbol": v[2], "strikePrice": float(k), "bid": v[0], "ask": v[1]}] for k, v in c[s].items()}}
+                                           for s in ("put", "call")}}
+        spx = spx_at(m)
+        out = {"$SPX": {"quote": {"lastPrice": spx, "closePrice": PREV, "tradeTime": now.timestamp() * 1000}},
+               "$VIX": {"quote": {"lastPrice": 15, "closePrice": 16.0}}, "$VIX3M": {"quote": {"lastPrice": 17, "closePrice": 18.0}}, "errors": ["ignored"]}
+        for s in q["symbols"].split(",")[3:]:
+            b, a = price(spx, int(s[-8:]) / 1000, s[-9] == "P", 16 - now.hour - now.minute / 60)
+            out[s] = {"quote": {"bidPrice": b, "askPrice": a}}
+        return out
+
+
+def whole_day(**schwab):
+    """The price feed and the desk together, minute by minute from 9:20 to 4:30."""
+    import desk_feed
+
+    desk_feed._day.clear()
+    d, c = Desk(), FakeSchwab(**schwab)
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(430):
+            c.now = at(9, 20) + timedelta(minutes=i)
+            dr.write(os.path.join(tmp, "desk-legs.json"), {"symbols": d.legs})
+            try:
+                desk_feed.step(c, c.now, tmp)
+            except RuntimeError:
+                pass
+            dr.clock = lambda: c.now + timedelta(seconds=25)
+            dr.step(d.state, dr.read(os.path.join(tmp, "desk-feed.json"), None), c.now + timedelta(seconds=5), False, d.save, d.want,
+                    lambda t, b: d.sent.append((t, b)), d.decide, lambda *a: {"summary": "ok", "notes": [], "proposals": []})
+            d.want(dr.legs_wanted(d.state))
+    return d, c, [len(b["closed"]) for b in d.state["books"].values()], sum(len(b["open"]) for b in d.state["books"].values())
+
+
+def prices() -> None:
+    print("prices and desk together")
+    d, c, closed, left = whole_day()
+    check("a normal day: both accounts trade and settle", closed[0] == closed[1] > 0 and not left, (closed, left))
+    check("one options request an hour, one quote request a minute", c.calls["chains"] == 6 and c.calls["markets"] == c.calls["daily"] == 1 and c.calls["quotes"] <= 400, c.calls)
+    import contextlib
+    import io
+
+    import desk_feed
+
+    c.now = at(16)
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        good, bad = desk_feed.check(c), desk_feed.check(FakeSchwab(broken=("quotes", "markets", "daily", "minute")))
+    check("the live check tells good from bad", good == 0 and bad == 4, said.getvalue())
+    d, c, closed, left = whole_day(is_open=False)
+    check("a holiday: one look at the hours, nothing else", closed == [0, 0] and c.calls == {"markets": 1}, c.calls)
+    d, c, closed, left = whole_day(hour_shut=13)
+    check("a half day settles at its own close", closed[0] > 0 and not left and all(p["hour"] < 13 for p in d.state["proposals"]), (closed, left))
+    d, c, closed, left = whole_day(broken=("chains",))
+    check("no option prices, no trades", closed == [0, 0] and not d.state["proposals"])
+
+
+def page() -> None:
+    import urllib.error
+    import urllib.request
+
+    import desk_web
+
+    print("the page")
+    d = Desk()
+    v = dr.view(d.state, None, at(9))
+    check("before any prices there is something to show", v["books"][0]["equity"] == 50_000 and not v["proposals"])
+    d.go(at(12, 1)), d.go(at(12, 3))
+    v = json.loads(json.dumps(dr.view(d.state, feed(at(12, 4), d.legs), at(12, 4))))
+    p = v["proposals"][0]
+    check("an open trade shows in both accounts", p["action"] == "approve" and p["rules"]["n"] and p["agents"]["n"] and p["result"] is None and all(b["open"][0]["pnl"] is not None for b in v["books"]), v)
+    d.go(at(16, 8), final={"date": DAY, "close": 7000.0})
+    v = dr.view(d.state, None, at(16, 9))
+    check("a finished one shows its result", v["proposals"][0]["rules"]["result"] is not None and v["books"][0]["trades"] == 1 and not v["books"][0]["open"], v)
+    d = Desk()
+    d.go(at(12, 1), closes={})
+    check("an hour without a trade says why", d.state["today"] and d.state["today"][0]["hour"] == 12, d.state["today"])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        flag = os.path.join(tmp, "flag")
+        server = desk_web.serve(0, lambda: {**v, "paused": dr.is_paused(flag)}, lambda w: dr.press(w, flag), host="127.0.0.1")
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def call(path, word=None, head=True):
+            q = urllib.request.Request(base + path, data=word and word.encode(), headers={"X-Desk": "1"} if head else {})
+            try:
+                with urllib.request.urlopen(q, timeout=5) as r:
+                    return r.status, r.read().decode()
+            except urllib.error.HTTPError as exc:
+                return exc.code, ""
+
+        check("the page and its data are served", "Spread Desk" in call("/")[1] and json.loads(call("/status")[1])["books"] and call("/desk-state.json")[0] == 404)
+        check("Pause", call("/command", "pause")[0] == 200 and dr.is_paused(flag))
+        check("Resume", call("/command", "resume")[0] == 200 and not dr.is_paused(flag))
+        check("another website can't press them, and nothing else is accepted",
+              call("/command", "pause", head=False)[0] == 403 and call("/command", "sell")[0] == 400 and not dr.is_paused(flag))
+        server.shutdown(), server.server_close()
+        s = dr.fresh_state()
+        s["books"]["agents"]["stopped"] = True
+        dr.resume(s, flag)
+        check("resuming also lifts the 10% stop", not s["books"]["agents"]["stopped"] and not os.listdir(tmp))
+    check("messages open the desk's page", desk_web.address(None, "http://pi:3000") == "http://pi:3005" and desk_web.address("http://x:1/", "") == "http://x:1" and desk_web.address(None, "https://a") == "")
+
+
 def main() -> int:
-    for part in (rules, a_day, trouble, agents):
+    for part in (rules, a_day, trouble, agents, prices, page):
         part()
     print(f"\n{len(FAILED)} FAILED: " + "; ".join(FAILED) if FAILED else "\nall passed")
     return 1 if FAILED else 0

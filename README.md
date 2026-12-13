@@ -103,7 +103,7 @@ expires; `logout` revokes and deletes it.
 
 ## Spread Desk (optional, paper only)
 
-Sells same-day SPX credit spreads on two $50,000 **paper** accounts. There is no broker client in it.
+Sells same-day SPX credit spreads on two $50,000 **paper** accounts. It can read Schwab's market data and nothing else; there is no order call in it.
 
 | Account | Who decides |
 |---|---|
@@ -117,11 +117,15 @@ Sells same-day SPX credit spreads on two $50,000 **paper** accounts. There is no
 They think with an [Ollama](https://ollama.com) model on another computer. If it is off, the agent account skips the trade.
 
 **Turn it on**
-1. `DESK_FEED=1` in `bridge-state/.env`, then restart the bridge. This makes it collect same-day SPX prices.
-2. `DESK_MODEL_URL=http://<your-pc>:11434` in `trader-state/.env`.
-3. Put `docker-compose.desk.yml` in the stack folder, add it to `COMPOSE_FILE` in `.env`, and run `docker compose up -d`.
+1. `DESK_MODEL_URL=http://<your-pc>:11434` in `trader-state/.env`.
+2. Put `docker-compose.desk.yml` in the stack folder, add it to `COMPOSE_FILE` in `.env`, and run `docker compose up -d`.
+
+It has its own page at `http://<your-pi>:3005` (`DESK_PORT` in the stack's `.env`): both accounts, every decision with the agent's reason, and a Pause button. Like the dashboard it has no password, so keep it on your own network.
+
+It runs in its own container and fetches its own prices. The bridge and dashboard run none of it. The one thing it borrows is the bridge's current Schwab sign-in, read-only, so the bridge has to be running and connected.
 
 ```
+docker compose exec desk python /opt/trader/desk_run.py check     # are Schwab's prices getting through?
 docker compose exec desk python /opt/trader/desk_run.py status    # results so far
 docker compose exec desk python /opt/trader/desk_run.py pause     # no new trades
 docker compose exec desk python /opt/trader/desk_run.py resume

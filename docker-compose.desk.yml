@@ -1,7 +1,7 @@
 # The Spread Desk: same-day SPX credit spreads on two paper accounts, one of them with AI agents.
-# Opt-in. Append :docker-compose.desk.yml to COMPOSE_FILE in the stack's .env, set DESK_FEED=1 in
-# bridge-state/.env (restart the bridge) and DESK_MODEL_URL in trader-state/.env.
-# It uses the trader's image but runs on its own: the Auto Trader does not know it exists.
+# Opt-in, and all of it lives in the trader: its own container, price feed and page
+# (http://<your-pi>:3005). The bridge and the dashboard run none of it. Append
+# :docker-compose.desk.yml to COMPOSE_FILE in the stack's .env and set DESK_MODEL_URL in trader-state/.env.
 services:
   desk:
     image: ghcr.io/justintimefordinner-lang/portfolio-trader:${IMAGE_TAG:-latest}
@@ -9,8 +9,12 @@ services:
     restart: unless-stopped
     user: "${UID:-1000}:${GID:-1000}"
     command: ["python", "/opt/trader/desk_run.py"]
+    ports:
+      - "${DESK_PORT:-3005}:8080"
     environment:
       TZ: ${TZ:-America/Denver}
+      DESK_PORT: ${DESK_PORT:-3005}
     volumes:
       - ./trader-state:/state
-      - ./data:/app/data
+      # The bridge's current Schwab sign-in, read-only. Not the app key or secret.
+      - ./bridge-state/token.json:/schwab/token.json:ro

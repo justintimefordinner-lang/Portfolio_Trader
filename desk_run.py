@@ -4,7 +4,8 @@ desk_run.py — the Spread Desk: same-day SPX credit spreads on two $50,000 PAPE
   rules    trades whatever the tested setups propose, at the size the risk rules allow
   agents   the same proposals, but the market agent may shrink or block each one
 
-It reads the bridge's desk-feed.json; there is no broker client in this program.
+Prices come from desk_feed.py, which runs alongside it and can only read Schwab's market
+data. Nothing in this program can place an order. desk_web.py serves its page.
 Runs as its own container (docker-compose.desk.yml), so the Auto Trader is not involved.
 
 Each entry hour (10:00 to 15:00 Eastern): watchers -> setup book -> spread -> risk rules.
@@ -15,6 +16,7 @@ what a stop at half and at one times the credit would have done.
 
   python desk_run.py            run
   python desk_run.py status     results so far
+  python desk_run.py check      are Schwab's prices getting through? (works on closed days too)
   python desk_run.py pause      no new trades in either account (open ones run to the close)
   python desk_run.py resume     trade again, also after the 10% drawdown stop
 """
@@ -23,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -38,7 +41,6 @@ import desk_agents  # noqa: E402
 import notify  # noqa: E402
 from trader import to_et  # noqa: E402
 
-DATA_DIR = os.environ.get("APP_DATA_DIR", "/app/data")
 STATE_DIR = os.environ.get("TRADER_STATE_DIR", ".")
 STATE_FILE = "desk-state.json"
 PAUSE_FILE = "desk-paused"
@@ -48,6 +50,7 @@ PUSH = (os.environ.get("DESK_PUSH") or "1").strip() != "0"
 ENTRY_MIN = 10  # minutes after the hour in which its prices still count
 FILL_MIN = 10  # minutes after the hour's prices by which the agent account must be filled
 AGENT_SEC = 240
+PORT = 8080  # inside the container; DESK_PORT in the stack's .env is the one you browse to
 NAMES = {"rules": "Rules only", "agents": "Rules + agents"}
 RISK = desk.Risk()
 _setups: list = []
@@ -86,7 +89,7 @@ def fresh_state() -> dict:
         return {"equity": CASH, "full": CASH, "high": CASH, "peak": CASH, "drop": 0.0, "day": CASH, "stopped": False, "open": [], "closed": []}
 
     return {"version": 1, "date": None, "done": [], "proposals": [], "pending": [], "books": {k: book() for k in NAMES},
-            "notes": [], "suggestions": [], "review": None, "reviews": []}
+            "notes": [], "suggestions": [], "review": None, "reviews": [], "today": []}
 
 
 # ---------------------------------------------------------------- reading the feed
@@ -100,7 +103,7 @@ def age(stamp: str | None, now: datetime) -> float:
 
 def day_prices(feed: dict, now: datetime) -> list[float]:
     """Every minute's SPX close from the open to now. Raises when too much of it is missing.
-    Schwab's minute bars if they reach this hour, otherwise the bridge's own once-a-minute samples."""
+    Schwab's minute bars if they reach this hour, otherwise the desk's own once-a-minute samples."""
     opened = datetime.fromisoformat(feed["open"])
     first, hour = opened.hour * 60 + opened.minute, now.hour * 60
     bars = feed.get("minutes") or {}
@@ -129,7 +132,7 @@ def legs_of(feed: dict, chain: dict) -> dict:
 
 
 def legs_wanted(state: dict, extra=()) -> list[str]:
-    """The option symbols the bridge should price every minute."""
+    """The option symbols desk_feed.py should price every minute."""
     s = [p["spread"] for p in state["proposals"] if p["result"] is None and p["date"] == state["date"]]
     s += [t["spread"] for b in state["books"].values() for t in b["open"]]
     s += [x["small"] for x in state["pending"] if x["small"]] + list(extra)
@@ -282,7 +285,7 @@ def step(state: dict, feed: dict | None, now: datetime, paused: bool, save, want
         log(f"settled {day} at {known[day]}: " + (", ".join(f"{t['book']} {t['result']:+.0f}" for t in closed) or "no trades"))
         push("Spread Desk: day finished", end_of_day(state, day, closed))
     if feed["date"] == today and state["date"] != today:
-        state.update(date=today, done=[], pending=[])
+        state.update(date=today, done=[], pending=[], today=[])
         for b in state["books"].values():
             b["day"] = b["equity"]
         save(state)
@@ -299,6 +302,7 @@ def step(state: dict, feed: dict | None, now: datetime, paused: bool, save, want
                 propose(state, feed, c, now, paused, save, want_legs, push, decide or desk_agents.market_agent)
             except (ValueError, KeyError, TypeError) as exc:
                 log(f"{now.hour}:00 no trade: {exc}")
+                state["today"].append({"hour": now.hour, "text": f"no trade: {exc}"})
         save(state)
     else:
         night(state, now, save, push, review or desk_agents.review_agent)
@@ -310,12 +314,14 @@ def propose(state, feed, c, now, paused, save, want_legs, push, decide) -> None:
     found = desk.matches(setups(), now.hour, seen)
     if not found:
         log(f"{now.hour}:00 no setup fits ({', '.join(k for k, v in seen.items() if v)})")
+        state["today"].append({"hour": now.hour, "text": "no tested setup fits"})
         return
     todo = []
     for side, hits in found.items():
         s = desk.pick_spread({float(k): (v[0], v[1]) for k, v in c[side].items()}, spx, side, DELTA)
         if not s:
             log(f"{now.hour}:00 a {side} setup fits, but no suitable spread is quoted")
+            state["today"].append({"hour": now.hour, "text": f"a {side} setup fits, but no suitable spread is quoted"})
             continue
         s |= {"sym_short": c[side][f"{s['short']:g}"][2], "sym_long": c[side][f"{s['long']:g}"][2]}
         p = {"id": f"{state['date']}-{now.hour}-{side}", "date": state["date"], "hour": now.hour, "side": side, "spx": spx,
@@ -432,6 +438,50 @@ def status(state: dict) -> str:
     return "\n".join(out)
 
 
+def view(state: dict, feed: dict | None, now: datetime) -> dict:
+    """What the desk's own page shows."""
+    feed = feed or {}
+    legs = feed.get("legs") or {}
+    books = []
+    for k, b in state["books"].items():
+        held = []
+        for t in b["open"]:
+            v = value(t["spread"], legs)
+            held.append({"text": describe(t["spread"]), "n": t["n"], "credit": t["spread"]["credit"],
+                         "pnl": round((t["spread"]["credit"] - v["mid"]) * 100 * t["n"], 2) if v else None})
+        books.append({"id": k, "name": NAMES[k], "equity": round(mark(b, legs), 2), "trades": len(b["closed"]), "wins": sum(t["result"] > 0 for t in b["closed"]),
+                      "drop": round(b["drop"], 4), "stopped": b["stopped"], "open": held})
+
+    def traded(p, k):
+        b = state["books"][k]
+        t = next((t for t in b["closed"] + b["open"] if t["id"] == p["id"]), None)
+        return {"n": t["n"], "result": t.get("result")} if t else None
+
+    rows = [{"id": p["id"], "date": p["date"], "hour": p["hour"], "text": describe(p["spread"]), "credit": p["spread"]["credit"], "setups": p["setups"],
+             "action": p["action"], "reason": p["reason"], "result": p["result"], "rules": traded(p, "rules"), "agents": traded(p, "agents")}
+            for p in state["proposals"][-40:]]
+    return {"asOf": now.isoformat(timespec="minutes"), "feedAsOf": feed.get("asOf"), "model": bool(desk_agents.URL), "startingCash": CASH,
+            "date": state["date"], "today": state["today"], "books": books, "proposals": rows, "review": state["reviews"][-1] if state["reviews"] else None,
+            "notes": [n["text"] for n in state["notes"]], "suggestions": state["suggestions"][-5:]}
+
+
+def press(word: str, flag: str) -> bool:
+    """Pause or resume, from the page or the command line. The running desk acts within seconds."""
+    if word not in ("pause", "resume"):
+        return False
+    if word == "pause":
+        if os.path.exists(flag + "-off"):
+            os.remove(flag + "-off")
+        open(flag, "w").close()
+    else:
+        open(flag + "-off", "w").close()
+    return True
+
+
+def is_paused(flag: str) -> bool:
+    return os.path.exists(flag) and not os.path.exists(flag + "-off")
+
+
 def resume(state: dict, flag: str) -> None:
     for b in state["books"].values():
         if b["stopped"]:
@@ -447,8 +497,12 @@ def main() -> int:
     if cmd == "status":
         print(status(read(path, None) or fresh_state()) + ("\n\nPAUSED" if os.path.exists(flag) else ""))
         return 0
+    if cmd == "check":
+        import desk_feed
+
+        return min(desk_feed.check(), 1)
     if cmd in ("pause", "resume"):
-        open(flag if cmd == "pause" else flag + "-off", "w").close()
+        press(cmd, flag)
         print("Paused: no new trades. Open ones run to the close." if cmd == "pause" else "Trading again within a few seconds.")
         return 0
     if cmd != "run":
@@ -456,34 +510,49 @@ def main() -> int:
         return 2
     if os.path.exists(path) and read(path, None) is None:
         raise SystemExit(f"{path} can't be read. Not starting over on top of it; move it away to begin fresh.")
+    import desk_feed
+    import desk_web
+
+    phone = notify.config()
+    phone["app_url"] = desk_web.address(os.environ.get("DESK_URL"), phone["app_url"])  # tapping a message opens the desk
     state, asked, last = read(path, None) or fresh_state(), None, None
+
+    shown: dict = {}
+
+    def show():
+        shown["view"] = view(state, read(os.path.join(STATE_DIR, "desk-feed.json"), None), clock()) | {"problem": desk_feed.problem}
 
     def save(s):
         write(path, s)
+        show()
 
     def push(title, body):
         if PUSH:
-            notify.push_text(title, body)
+            notify.push_text(title, body, phone)
 
     def want_legs(symbols):
         nonlocal asked
         if symbols != asked:
-            write(os.path.join(DATA_DIR, "desk-legs.json"), {"symbols": symbols})
+            write(os.path.join(STATE_DIR, "desk-legs.json"), {"symbols": symbols})
             asked = symbols
 
     log(f"started, PAPER only: {len(setups())} setups, two ${CASH:,.0f} accounts, agents " + (f"on ({desk_agents.MODEL})" if desk_agents.URL else "OFF (set DESK_MODEL_URL)"))
+    show()
+    threading.Thread(target=desk_feed.run, args=(STATE_DIR, log), daemon=True).start()
+    desk_web.serve(PORT, lambda: {**shown["view"], "paused": is_paused(flag)}, lambda word: press(word, flag))
     while True:
         try:
             if os.path.exists(flag + "-off"):
                 resume(state, flag)
                 save(state)
                 log("resumed")
-            now, feed = clock(), read(os.path.join(DATA_DIR, "desk-feed.json"), None)
+            now, feed = clock(), read(os.path.join(STATE_DIR, "desk-feed.json"), None)
             key = ((feed or {}).get("asOf"), now.strftime("%H:%M"))
             if key != last:
                 last = key
-                step(state, feed, now, os.path.exists(flag), save, want_legs, push)
+                step(state, feed, now, is_paused(flag), save, want_legs, push)
                 want_legs(legs_wanted(state))
+            show()
         except Exception as exc:  # noqa: BLE001 — one bad pass must not stop the desk
             log(f"ERROR {type(exc).__name__}: {exc}")
         time.sleep(5)

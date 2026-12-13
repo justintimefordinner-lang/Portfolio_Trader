@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spread Desk</title>
+<style>
+:root { --bg:#0a0e14; --card:#121826; --card2:#1a2234; --line:#232c3f; --text:#e7ecf3; --muted:#93a0b8; --up:#6ee7b7; --down:#fda4af; --warn:#fde68a; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+main { max-width:760px; margin:0 auto; padding:16px 16px 40px; }
+header { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+h1 { font-size:20px; margin:0 } h2 { font-size:14px; margin:0 0 8px }
+p { margin:0 } .muted,small { color:var(--muted); font-size:12px }
+.card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px 16px; margin-top:12px; }
+.books { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:12px; margin-top:12px } .books .card { margin:0 }
+.row { display:flex; justify-content:space-between; gap:12px } .row > :last-child { flex-shrink:0 }
+.big { font-size:24px; font-weight:600 } .num { font-variant-numeric:tabular-nums }
+.up { color:var(--up) } .down { color:var(--down) } .warn { color:var(--warn) }
+button { font:inherit; font-weight:500; min-height:40px; padding:0 18px; border-radius:20px; border:1px solid var(--line); background:var(--card2); color:var(--text); cursor:pointer; }
+button:disabled { opacity:.6 } button:focus-visible { outline:2px solid var(--up); outline-offset:2px }
+.trade { border-top:1px solid var(--line); padding:10px 0 } .trade:first-of-type { border-top:0; padding-top:0 } .trade:last-child { padding-bottom:0 }
+ul { margin:6px 0 0; padding-left:18px } .pre { white-space:pre-line }
+[hidden] { display:none !important }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Spread Desk</h1><p class="muted" id="state">Loading…</p></div>
+    <button id="button" hidden></button>
+  </header>
+  <p class="card warn" id="alert" role="status" hidden></p>
+  <div class="books" id="books"></div>
+  <section class="card"><h2>Trades and the agent's reasons</h2><div id="trades"></div></section>
+  <section class="card" id="quiet" hidden><h2>Hours without a trade</h2><ul class="muted" id="hours"></ul></section>
+  <section class="card" id="review" hidden><h2>Nightly review</h2><div id="reviewBody"></div></section>
+  <p class="muted" style="margin-top:14px">Paper money only: nothing here can place an order. Same-day SPX credit spreads, checked hourly from 10 AM to 3 PM Eastern. Both accounts are offered the same trades; in the second, an AI agent can shrink or block each one.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+// Everything is added as text, never as HTML: headlines and model answers end up here.
+const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; };
+const money = n => "$" + Math.round(n).toLocaleString();
+const signed = n => (n < 0 ? "−$" : "+$") + Math.abs(Math.round(n)).toLocaleString();
+const gain = n => el("span", "num " + (n < 0 ? "down" : "up"), signed(n));
+const hour = h => (h % 12 || 12) + (h < 12 ? " AM" : " PM") + " ET";
+const day = d => new Date(d + "T12:00:00").toLocaleDateString([], { month: "short", day: "numeric" });
+const SAID = { approve: ["Approved", "up"], shrink: ["Made smaller", "warn"], block: ["Blocked", "down"], "no answer": ["No answer", "muted"], "not asked": ["Not asked", "muted"] };
+let paused = false, busy = false;
+
+function book(b, start) {
+  const c = el("div", "card", el("div", "row", el("strong", "", b.name), gain(b.equity - start)), el("div", "big num", money(b.equity)),
+    el("small", "", (b.trades ? `${b.wins} of ${b.trades} won` : "No finished trades") + ` · biggest drop ${(b.drop * 100).toFixed(1)}%`));
+  if (b.stopped) c.append(el("p", "down", "Stopped: 10% below its high. Resume starts it again."));
+  for (const t of b.open) c.append(el("div", "row num", `Open: ${t.n} × ${t.text}`, t.pnl == null ? el("span", "muted", "no price") : gain(t.pnl)));
+  return c;
+}
+function did(name, t) {
+  return el("span", "", name + ": ", !t ? "no trade" : t.result == null ? `sold ${t.n}, open` : gain(t.result));
+}
+function trade(p) {
+  const [word, cls] = SAID[p.action] || ["Deciding…", "muted"];
+  const foot = el("div", "muted", did("Rules", p.rules), " · ", did("Agents", p.agents));
+  if (p.action === "block" && p.result != null) foot.append(" · one spread would have made ", gain(p.result));
+  return el("div", "trade", el("div", "row", el("span", "num", `${day(p.date)}, ${hour(p.hour)} · ${p.text} for ${p.credit.toFixed(2)}`), el("span", cls, word)),
+    p.reason ? el("p", "muted", p.reason) : null, foot);
+}
+function draw(s) {
+  paused = s.paused || s.books.some(b => b.stopped);
+  const when = t => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZone: "America/New_York" }) + " ET";
+  $("state").textContent = (s.paused ? "Paused, no new trades" : "Running") + " · prices " + (s.feedAsOf ? `from ${day(s.feedAsOf.slice(0, 10))}, ${when(s.feedAsOf)}` : "not received yet");
+  const b = $("button"); b.hidden = false; if (!busy) b.textContent = paused ? "Resume" : "Pause";
+  const bad = [s.problem && "Price problem: " + s.problem, !s.model && "No AI model is set up, so the agent account won't trade."].filter(Boolean);
+  $("alert").hidden = !bad.length; $("alert").textContent = bad.join(" ");
+  $("books").replaceChildren(...s.books.map(b => book(b, s.startingCash)));
+  $("trades").replaceChildren(...(s.proposals.length ? [...s.proposals].reverse().map(trade) : [el("p", "muted", "None yet. The first chance is 10 AM Eastern on the next trading day.")]));
+  $("quiet").hidden = !s.today.length;
+  $("hours").replaceChildren(...s.today.map(t => el("li", "", `${day(s.date)}, ${hour(t.hour)}: ${t.text}`)));
+  const r = [];
+  if (s.review) r.push(el("small", "", day(s.review.day)), el("p", "pre", s.review.summary));
+  if (s.notes.length) r.push(el("p", "muted", "Notes the agent trades with:"), el("ul", "", ...s.notes.map(n => el("li", "", n))));
+  for (const x of s.suggestions) r.push(el("p", "warn", `Suggested ${day(x.date)}, yours to decide: ${x.change}`), el("p", "muted", x.evidence));
+  $("review").hidden = !r.length; $("reviewBody").replaceChildren(...r);
+}
+async function load() {
+  try { const r = await fetch("status", { cache: "no-store" }); if (!r.ok) throw 0; draw(await r.json()); }
+  catch { $("alert").hidden = false; $("alert").textContent = "The desk isn't answering. This page keeps trying."; }
+}
+$("button").onclick = async () => {
+  busy = true; $("button").disabled = true; $("button").textContent = "Working…";
+  try { await fetch("command", { method: "POST", headers: { "X-Desk": "1" }, body: paused ? "resume" : "pause" }); await new Promise(r => setTimeout(r, paused ? 6000 : 300)); } catch {}
+  busy = false; $("button").disabled = false; load();
+};
+load(); setInterval(load, 15000);
+</script>
+</body>
+</html>
